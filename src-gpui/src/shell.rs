@@ -40,12 +40,13 @@ pub use foreground::{
     dismiss_on_foreground, follow_visibility, open_url, resync_visibility, show_main,
     started_hidden, toggle_main, window_state,
 };
-pub(crate) use foreground::{ignored_pointer, ignores_pointer};
+pub(crate) use foreground::{ignored_pointer, ignores_pointer, show_task_manager};
 pub(crate) use gdi_icon::{TaskbarGroup, TaskbarLook, clear_preview_painter};
 pub use gdi_icon::{taskbar_color, taskbar_preview};
 pub use main_wndproc::{mark_right_press, right_press, sample_anchor, tray_hover};
 pub(crate) use taskbar::{Adjust as TaskbarAdjust, Adjusted as TaskbarAdjusted};
 pub(crate) use taskbar_draw::default_family as taskbar_default_family;
+pub(crate) use taskbar_draw::text_image;
 pub(crate) use tray_anchor::Anchor;
 
 use foreground::unhook_foreground;
@@ -141,6 +142,16 @@ pub(crate) fn hwnd_of(window: &gpui_kit::gpui::Window) -> HWND {
     }
 }
 
+/// The window's title on the desktop, by which tests tell windows apart
+/// (GPUI reads it only on macOS).
+pub(crate) fn window_title(window: &gpui_kit::gpui::Window) -> String {
+    let mut title = [0u16; 256];
+    let length = unsafe { GetWindowTextW(hwnd_of(window), &mut title) };
+    String::from_utf16_lossy(&title[..length.max(0) as usize])
+}
+
+/// Rounds a pop-up's corners and keeps the system's border along them, as
+/// the system's own flyouts have it: GPUI takes the border off pop-ups.
 pub(crate) fn round_corners(hwnd: HWND) {
     unsafe {
         let round = DWMWCP_ROUND;
@@ -149,6 +160,14 @@ pub(crate) fn round_corners(hwnd: HWND) {
             DWMWA_WINDOW_CORNER_PREFERENCE,
             (&raw const round).cast(),
             size_of_val(&round) as u32,
+        );
+        // Fails before Windows 11, which draws no such border.
+        let border = DWMWA_COLOR_DEFAULT;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border).cast(),
+            size_of_val(&border) as u32,
         );
     }
 }
@@ -378,6 +397,7 @@ pub fn build_tray(app: &Host) -> anyhow::Result<()> {
     apply_thresholds(&settings.thresholds);
     let initial = tray::Update {
         title: app_title(),
+        hidden: !settings.tray_visible,
         look: settings.tray_icon,
         tip: !settings.tray_card,
         light: taskbar_light(),
@@ -555,13 +575,20 @@ pub fn rest_on_test_taskbar(target: TaskbarTarget) -> Option<(TaskbarTarget, Anc
     Some((target, test_work(anchor, *TEST_WORK.lock().unwrap())))
 }
 
-/// How tall the work area is that a test's cards of the taskbar monitor
-/// open in, logical pixels; none for their display's (`taskbarWork`).
+/// Where a test opens the taskbar monitor's panel (`taskbarPanel`): as
+/// `taskbar_monitor_anchor`, in the work area `taskbarWork` sets.
+pub fn test_taskbar_panel_anchor() -> Option<Anchor> {
+    taskbar_monitor_anchor().map(|anchor| test_work(anchor, *TEST_WORK.lock().unwrap()))
+}
+
+/// How tall the work area is that a test's cards and panel of the taskbar
+/// monitor open in, logical pixels; none for their display's
+/// (`taskbarWork`).
 static TEST_WORK: Mutex<Option<i32>> = Mutex::new(None);
 
-/// Has a test's cards of the taskbar monitor open in a work area `height`
-/// logical pixels tall, or in their display's for none: what fits in a
-/// card then does not depend on the display the test runs on.
+/// Has a test's cards and panel of the taskbar monitor open in a work area
+/// `height` logical pixels tall, or in their display's for none: what fits
+/// in them then does not depend on the display the test runs on.
 pub fn set_test_taskbar_work(height: Option<i32>) {
     *TEST_WORK.lock().unwrap() = height;
 }
@@ -670,6 +697,14 @@ pub(crate) fn set_card_open(open: bool) {
     RUNTIME.card_open.store(open, Ordering::Relaxed);
 }
 
+pub(crate) fn taskbar_window_count() -> Option<u8> {
+    RUNTIME
+        .taskbar
+        .try_lock()
+        .ok()
+        .map(|worker| u8::from(worker.is_some()))
+}
+
 pub fn set_desktop_monitor_shown(shown: bool) {
     let before = RUNTIME.desktop_monitor.swap(shown, Ordering::Relaxed);
     // Shown while the window is away: a fresh sample at the faster pace.
@@ -743,12 +778,17 @@ pub fn set_tray_reading(cpu: f64, memory: f64) {
     }
 }
 
-/// The tray icon's look, its hover card and what a right click opens.
+/// Whether the tray icon shows, its look, its hover card and what a right
+/// click opens.
 pub fn apply_tray(settings: &Settings) {
     if let Some(worker) = RUNTIME.tray.lock().unwrap().clone() {
-        worker.style(settings.tray_icon, !settings.tray_card);
+        worker.style(
+            settings.tray_visible,
+            settings.tray_icon,
+            !settings.tray_card,
+        );
     }
-    if !settings.tray_card
+    if (!settings.tray_card || !settings.tray_visible)
         && RUNTIME.card_open.swap(false, Ordering::Relaxed)
         && let Some(app) = RUNTIME.host.get()
     {

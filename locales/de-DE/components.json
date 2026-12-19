@@ -9,7 +9,7 @@
   "tray": {
     "icon": {
       "title": "Symbol im Infobereich",
-      "desc": "Verlauf zeigt die letzten CPU-Messwerte als Spalten, Anteil zeigt die aktuelle Auslastung als Punkteraster und Zahl als Prozentwert; alle drei werden nach den Schwellenwerten der CPU-Auslastung bernsteinfarben oder rot, standardmäßig ab 80 % bernsteinfarben. Läufer bewegt die Katze im Tempo der CPU-Auslastung und färbt sie nach der Speicherauslastung: ab 70 % bernsteinfarben, ab 90 % rot.",
+      "desc": "Alle Stile außer dem App-Symbol zeigen die aktuelle CPU-Auslastung. Verlauf, Anteil und Zahl wechseln die Farbe nach der CPU-Auslastung unter „Schwellenwerte“; die Farbe von Läufer zeigt die Speicherauslastung: ab 70 % bernsteinfarben, ab 90 % rot.",
       "logo": "App-Symbol",
       "load": "Verlauf",
       "share": "Anteil",
@@ -30,25 +30,39 @@
       "title": "Infobereich und Komponenten",
       "desc": "Symbol, Schnellfenster, Verhalten beim Schließen und das Intervall im Infobereich.",
       "open": "Komponenten öffnen"
+    },
+    "show": {
+      "title": "Symbol im Infobereich anzeigen",
+      "desc": "Ausgeschaltet läuft Argus im Hintergrund weiter; Messung, Verlauf und Regeln bleiben aktiv.",
+      "onlyRelaunch": "Globale Tastenkombination, Taskleistenanzeige und Desktopanzeige sind aus: Nach dem Schließen öffnet nur ein erneuter Start von Argus das Fenster."
+    },
+    "hide": {
+      "title": "Symbol im Infobereich ausblenden?",
+      "confirm": "Symbol ausblenden",
+      "body": "Nach dem Ausblenden lässt sich das Fenster nur durch erneutes Starten von Argus öffnen. Datenerfassung und Regeln laufen im Hintergrund weiter.",
+      "toast": "Tray-Symbol ausgeblendet. Es lässt sich unter „Komponenten“ jederzeit wieder einblenden."
     }
   },
   "metrics": {
     "title": "Angezeigte Werte",
     "desc": "Ziehen Sie eine Kategorie oder einen Wert, um die Reihenfolge zu ändern. Bei mehreren GPUs, Datenträgern oder Netzwerkadaptern lassen sich die Werte für jedes Gerät einzeln auswählen.",
-    "taskbarDesc": "Ziehen Sie eine Kategorie oder einen Wert, um die Reihenfolge zu ändern. Bei mehreren GPUs, Datenträgern oder Netzwerkadaptern lassen sich die Werte für jedes Gerät einzeln auswählen. Um einen ausgewählten Wert auf der Taskleiste umzubenennen, bewegen Sie den Zeiger darauf und klicken Sie auf ⋯ daneben. Bei Datenträger- und Netzwerkraten tauscht ⇅, welcher der beiden Werte oben steht.",
+    "taskbarDesc": "Kategorien oder Werte zum Sortieren ziehen; über einen gewählten Wert fahren, um ihn umzubenennen oder Lesen/Schreiben zu tauschen.",
     "group": {
       "cpu": "CPU",
       "memory": "Speicher",
       "gpu": "GPU",
       "disk": "Laufwerk",
       "network": "Netzwerk",
+      "board": "Motherboard",
       "other": "Sonstiges"
     },
     "all": {
       "disk": "Datenträger (smart)",
       "diskDetail": "Summe, Aktivität/Temp. max.",
       "network": "Alle Netzwerkadapter",
-      "networkDetail": "Datenrate summiert"
+      "networkDetail": "Datenrate summiert",
+      "board": "Alle Motherboard-Lüfter",
+      "boardDetail": "Höchste Drehzahl"
     },
     "gpuMemory": "{memory} dediziert",
     "gpuMain": "{memory} · Standard-GPU",
@@ -147,7 +161,14 @@
     "battery": {
       "name": "Akku",
       "short": "Akku",
-      "option": "Ladezustand"
+      "option": "Ladezustand",
+      "tag": "Ladung"
+    },
+    "batteryPower": {
+      "name": "Akkuleistung",
+      "short": "Akku",
+      "option": "Akkuleistung",
+      "tag": "Leist."
     },
     "uptime": {
       "name": "Betriebszeit",
@@ -156,11 +177,41 @@
     },
     "read": "L",
     "write": "S",
-    "onDevice": "{device} {metric}"
+    "onDevice": "{device} {metric}",
+    "gpuHotspot": {
+      "name": "GPU-Hotspot-Temperatur",
+      "short": "Hotspot",
+      "option": "Hotspot",
+      "tag": "Hotspot"
+    },
+    "gpuMemoryTemperature": {
+      "name": "VRAM-Temperatur",
+      "short": "VRAM",
+      "option": "VRAM-Temperatur",
+      "tag": "VRAM-Temp."
+    },
+    "memoryTemperature": {
+      "name": "Speichertemperatur",
+      "short": "RAM",
+      "option": "Temperatur"
+    },
+    "boardFan": {
+      "name": "Motherboard-Lüfter",
+      "numbered": "Lüfter {index}",
+      "short": "Lüfter",
+      "option": "Lüfter"
+    }
   },
   "desktop": {
     "title": "Desktopanzeige",
     "desc": "Zeigt die ausgewählten Werte in einem kleinen Fenster auf dem Desktop. Ein Doppelklick öffnet Argus, ein Rechtsklick das Menü.",
+    "color": {
+      "title": "Wertfarbe",
+      "desc": "Farbe der Werte im Normalzustand; bei Überschreitung gelten die Schwellenwerte.",
+      "default": "Einfarbig",
+      "custom": "Benutzerdefiniert",
+      "pick": "Farbe"
+    },
     "layout": {
       "title": "Darstellung",
       "desc": "Ein Bereich zeigt die Gerätegruppen untereinander; eine Leiste ordnet sie nebeneinander an und bricht bei Platzmangel zwischen den Gruppen um.",
@@ -211,7 +262,7 @@
     "desc": "Zeigt die ausgewählten Werte in der Taskleiste. Ein Klick zeigt oder verbirgt das Fenster, ein Rechtsklick öffnet einen Bereich, in dem sich Stil und angezeigte Werte ändern lassen.",
     "place": {
       "title": "Position",
-      "desc": "„Linke Seite“ gilt nur für die Taskleiste von Windows 11 mit zentrierten Schaltflächen, bei einer senkrechten Taskleiste für deren oberes Ende. Andernfalls erscheint die Anzeige neben dem Infobereich.",
+      "desc": "„Linke Seite“ bezeichnet bei einer senkrechten Taskleiste deren oberes Ende. Sind die Schaltflächen der nativen Taskleiste von Windows 11 links ausgerichtet, erscheint die Anzeige weiterhin neben dem Infobereich.",
       "tray": "Neben dem Infobereich",
       "start": "Linke Seite"
     },
@@ -243,14 +294,23 @@
       "one": "Eine Zeile"
     },
     "color": {
-      "title": "Wertefarbe",
-      "desc": "Werte bei Beschriftungen nutzen standardmäßig die Textfarbe der Taskleiste oder die Gerätefarbe; hohe Werte bleiben bernsteinfarben, kritische rot.",
+      "title": "Wertfarbe",
+      "desc": "Farbe der Werte im Normalzustand; bei Überschreitung gelten die Schwellenwerte.",
       "ink": "Einfarbig",
-      "tone": "Farbig"
+      "tone": "Farbig",
+      "custom": "Benutzerdefiniert",
+      "pick": "Farbe"
+    },
+    "labelColor": {
+      "title": "Beschriftungsfarbe",
+      "desc": "Farbe für Gerätenamen wie CPU, RAM und GPU. Schwellenwerte ändern ihre Farbe nicht.",
+      "system": "Einfarbig",
+      "device": "Farbig",
+      "custom": "Benutzerdefiniert",
+      "pick": "Farbe"
     },
     "size": {
       "title": "Textgröße",
-      "desc": "Größe von Text, Kurvenkacheln und Kapseln auf der Taskleiste für alle vier Stile.",
       "small": "Klein",
       "medium": "Mittel",
       "large": "Groß"
@@ -261,7 +321,6 @@
     },
     "format": {
       "title": "Zahlenformat",
-      "desc": "Schreibweise der Werte in der Taskleistenanzeige; die Desktopanzeige bleibt unverändert.",
       "standard": {
         "title": "Standard",
         "desc": "Wie in der Desktopanzeige"
@@ -295,7 +354,6 @@
       },
       "percent": {
         "title": "Prozentzeichen",
-        "desc": "Ausgeblendet stehen Prozente als bloße Zahlen.",
         "show": "Anzeigen",
         "hide": "Ausblenden"
       },
@@ -370,25 +428,30 @@
     },
     "font": {
       "title": "Schriftart",
-      "desc": "Schriftart der Taskleistenanzeige, unabhängig von der Schriftart der Oberfläche, für alle vier Stile. Fehlende Zeichen werden in den Systemschriftarten angezeigt.",
       "unsuitable": "Die Schriftart {name} kann die Werte nicht darstellen. Die Standardschriftart wird verwendet."
+    },
+    "fontWeight": {
+      "title": "Schriftstärke",
+      "desc": "Standard nutzt normale Beschriftungen und mittlere Werte. Fett setzt den gesamten Text der Taskleistenanzeige fett.",
+      "standard": "Standard",
+      "bold": "Fett"
     },
     "offset": {
       "title": "Abstand",
-      "trayDesc": "Abstand zwischen der Anzeige und dem Infobereich, um Platz für Widgets anderer Programme auf der Taskleiste zu lassen; bei 100 % Skalierung gemessen.",
-      "startDesc": "Abstand zwischen der Anzeige und dem linken Rand der Taskleiste, um Platz für Widgets anderer Programme auf der Taskleiste zu lassen; bei 100 % Skalierung gemessen.",
-      "topDesc": "Abstand zwischen der Anzeige und dem oberen Ende der Taskleiste, um Platz für Widgets anderer Programme auf der Taskleiste zu lassen; bei 100 % Skalierung gemessen.",
+      "trayDesc": "Abstand zum Infobereich (bei 100 % Skalierung), um Platz für andere Taskleisten-Widgets zu lassen.",
+      "startDesc": "Abstand zum linken Rand der Taskleiste (bei 100 % Skalierung), um Platz für andere Widgets zu lassen.",
+      "topDesc": "Abstand zum oberen Rand der Taskleiste (bei 100 % Skalierung), um Platz für andere Widgets zu lassen.",
       "unit": "px",
       "pixels": "Pixel",
       "reset": "Zurücksetzen",
-      "roomLeft": "Noch {count} px weiter nach links, ohne dass Werte ausgeblendet werden; die Markierung zeigt die weiteste Position.",
-      "roomRight": "Noch {count} px weiter nach rechts, ohne dass Werte ausgeblendet werden; die Markierung zeigt die weiteste Position.",
-      "roomUp": "Noch {count} px weiter nach oben, ohne dass Werte ausgeblendet werden; die Markierung zeigt die weiteste Position.",
-      "roomDown": "Noch {count} px weiter nach unten, ohne dass Werte ausgeblendet werden; die Markierung zeigt die weiteste Position.",
+      "roomLeft": "Noch {count} px nach links möglich (Markierung = weiteste Position für alle Werte).",
+      "roomRight": "Noch {count} px nach rechts möglich (Markierung = weiteste Position für alle Werte).",
+      "roomUp": "Noch {count} px nach oben möglich (Markierung = weiteste Position für alle Werte).",
+      "roomDown": "Noch {count} px nach unten möglich (Markierung = weiteste Position für alle Werte).",
       "farthest": "An der weitesten Position, an der alle Werte angezeigt werden.",
       "cut": {
-        "one": "Zu wenig Platz: {count} Wert wird nicht angezeigt und erscheint auf der Taskleiste als +{count}.",
-        "other": "Zu wenig Platz: {count} Werte werden nicht angezeigt und erscheinen auf der Taskleiste als +{count}."
+        "one": "Zu wenig Platz: {count} Wert ausgeblendet (+{count}).",
+        "other": "Zu wenig Platz: {count} Werte ausgeblendet (+{count})."
       },
       "unknown": "Sobald die Taskleistenanzeige erscheint, wird hier die weiteste Position markiert, an der alle Werte angezeigt werden."
     },
@@ -426,7 +489,7 @@
   },
   "thresholds": {
     "title": "Hoch und kritisch",
-    "desc": "Werte werden bei „Hoch“ bernsteinfarben und bei „Kritisch“ rot, in der Desktopanzeige wie in der Taskleistenanzeige; das Infobereichssymbol folgt der Zeile CPU-Auslastung. Dauer: Ein Wert wechselt die Farbe erst, nachdem er einen Schwellenwert so lange überschritten hat, und wechselt zurück, sobald er etwas darunter liegt.",
+    "desc": "Gilt für Desktop- und Taskleistenanzeige; das Infobereichssymbol folgt der Zeile CPU-Auslastung, ausgenommen Läufer. Ab „Hoch“ bernsteinfarben, ab „Kritisch“ rot; „Dauer“ legt fest, wie lange der Schwellenwert bis zum Farbwechsel überschritten sein muss.",
     "reading": "Messwert",
     "now": "Aktuell",
     "high": "Hoch",
@@ -437,6 +500,6 @@
     "reported": "Auto",
     "reset": "Standardwerte wiederherstellen",
     "resetAll": "Alle zurücksetzen",
-    "note": "Die Datenträgertemperatur folgt der vom Datenträger gemeldeten Warntemperatur, ohne Meldung 70 °C; die Akkuladung zählt nur im Akkubetrieb; Netzwerkraten haben keinen Schwellenwert, sofern keiner festgelegt ist."
+    "note": "Datenträgertemperatur nutzt standardmäßig die gemeldete Warntemperatur (sonst 70 °C); der Akkustand zählt nur im Akkubetrieb."
   }
 }

@@ -1,6 +1,6 @@
 {
   "productName": "Argus",
-  "version": "0.8.0",
+  "version": "0.9.1",
   "identifier": "dev.argus.taskmanager",
   "publisher": "Argus contributors",
   "copyright": "© 2026 Argus contributors",
@@ -8,13 +8,14 @@
   "community": {
     "url": "https://qm.qq.com/q/97YqJAQRNK",
     "group": "453803497",
+    "discord": "https://discord.gg/DUJzvrTNDq",
     "channel": "https://t.me/argustask"
   },
   "window": {
     "width": 1000,
     "height": 680,
-    "minWidth": 309,
-    "minHeight": 312
+    "minWidth": 640,
+    "minHeight": 480
   },
   "updater": {
     "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM2N0Q4MkYyQjFFRDQyMEUKUldRT1F1Mng4b0o5TmdmeHV5eWRHdGV6ek1UUXVuY0xRcmlxcDhTejlaODNRWGsvQi8zK2JHWDYK",

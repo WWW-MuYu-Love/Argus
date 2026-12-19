@@ -301,12 +301,18 @@ impl SettingsStore {
     }
 }
 
+/// Sparse JSON object for `settings`: only fields that differ from the
+/// defaults, within groups of settings as well.
+pub(super) fn saved_value(settings: &Settings) -> serde_json::Result<serde_json::Value> {
+    let mut value = serde_json::to_value(settings)?;
+    without_defaults(&mut value, &serde_json::to_value(Settings::default())?);
+    Ok(value)
+}
+
 /// The file's contents for `settings`: what differs from the defaults,
 /// within groups of settings as well.
 pub(super) fn saved(settings: &Settings) -> serde_json::Result<Vec<u8>> {
-    let mut value = serde_json::to_value(settings)?;
-    without_defaults(&mut value, &serde_json::to_value(Settings::default())?);
-    serde_json::to_vec_pretty(&value)
+    serde_json::to_vec_pretty(&saved_value(settings)?)
 }
 
 fn without_defaults(value: &mut serde_json::Value, default: &serde_json::Value) {
@@ -413,19 +419,19 @@ fn write_with_stage(path: &Path, bytes: &[u8], stage: &mut &'static str) -> std:
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let partial = path.with_extension("json.partial");
     *stage = "create temporary settings file";
-    let result = std::fs::File::create(&partial)
-        .and_then(|mut file| {
-            *stage = "write temporary settings file";
-            file.write_all(bytes)?;
-            *stage = "flush settings file";
-            file.sync_all()
-        })
-        .and_then(|_| {
-            *stage = "replace settings file";
-            std::fs::rename(&partial, path)
-        });
+    let (partial, mut file) = crate::staging::create(path)?;
+    let result = (|| {
+        *stage = "write temporary settings file";
+        file.write_all(bytes)?;
+        *stage = "flush settings file";
+        file.sync_all()
+    })();
+    drop(file);
+    let result = result.and_then(|_| {
+        *stage = "replace settings file";
+        std::fs::rename(&partial, path)
+    });
     if result.is_err() {
         let _ = std::fs::remove_file(&partial);
     }

@@ -19,7 +19,6 @@ const MIN_PAGE_CONTENT_WIDTH: f32 = 160.;
 /// The page width the side navigation gives way to: below it the
 /// navigation narrows (down to the rail), its saved width unchanged.
 const MIN_INTERACTIVE_PAGE_WIDTH: f32 = 256.;
-const COMPACT_TOP_NAV_HEIGHT: f32 = 280.;
 const NAV_INSET: f32 = 4.;
 /// Navigation width change per arrow key on its edge.
 const NAV_KEY_STEP: f32 = 16.;
@@ -85,7 +84,12 @@ impl TopTabScroll {
         if self.last_layout.replace(layout) == layout {
             return;
         }
-        let left = tab.left() + self.handle.offset().x;
+        // Mirrored, the offset moves the tabs the other way.
+        let left = if self.handle.is_mirrored() {
+            tab.left() - self.handle.offset().x
+        } else {
+            tab.left() + self.handle.offset().x
+        };
         let last_left = viewport.right() - tab.size.width.min(viewport.size.width);
         if left < viewport.left() || left > last_left {
             self.handle.scroll_to_item(selected);
@@ -220,7 +224,7 @@ impl Desktop {
                 }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                let width = match event.keystroke.key.as_str() {
+                let width = match mirror::logical_key(event.keystroke.key.as_str()) {
                     "left" => this.nav.nav_width - NAV_KEY_STEP,
                     "right" => this.nav.nav_width + NAV_KEY_STEP,
                     "home" => NAV_MIN_WIDTH,
@@ -361,7 +365,13 @@ impl Desktop {
                     let before = widths[..selected]
                         .iter()
                         .fold(px(0.), |left, width| left + *width + px(2.));
-                    return before + widths[selected] / 2. - marker_width / 2.;
+                    let x = before + widths[selected] / 2. - marker_width / 2.;
+                    // Right to left, the row starts at the right.
+                    return if gpui_kit::gpui::is_right_to_left_interface() {
+                        regions[0].size.width - x - marker_width
+                    } else {
+                        x
+                    };
                 }
                 let chosen = regions[selected + 1];
                 let (id, target) = if top {
@@ -393,11 +403,7 @@ impl Desktop {
             })
             .read(cx)
             .clone();
-        let top_nav_scroll = if top
-            && !morphing
-            && (f32::from(window.viewport_size().height) < COMPACT_TOP_NAV_HEIGHT
-                || self.compact_process_toolbar(window))
-        {
+        let top_nav_scroll = if top && !morphing && self.compact_process_toolbar(window) {
             Some(top_tabs.handle.clone())
         } else {
             top_tabs.last_layout.set(None);
@@ -411,11 +417,11 @@ impl Desktop {
         let container_scroll = entry_scroll.cloned();
         let track_container = track_region(0, self.nav.navigation_regions.clone(), owner.clone());
         let measure_container = move |bounds, window: &mut Window, cx: &mut App| {
-            let offset = container_scroll
-                .as_ref()
-                .map(ScrollHandle::offset)
-                .unwrap_or_default();
-            track_container(navigation_content_bounds(bounds, offset), window, cx);
+            track_container(
+                navigation_content_bounds(bounds, container_scroll.as_ref()),
+                window,
+                cx,
+            );
         };
         let entry = |index: usize, page: Page, glyph: &'static str| {
             let name = &names[index];
@@ -437,8 +443,7 @@ impl Desktop {
                 .rounded(px(4.))
                 .px(px(spacing))
                 .text_color(if chosen { p.ink } else { p.muted })
-                // The chosen page keeps its fill while hovered or pressed
-                // (`.nav-item[aria-selected]` follows `:hover` and `:active`).
+                // The chosen page keeps its stronger fill while hovered or pressed.
                 .hover(move |s| {
                     s.bg(if chosen { hover_strong } else { hover })
                         .text_color(p.ink)
@@ -463,13 +468,7 @@ impl Desktop {
                         if let Some((anchors, key)) = &test_anchor {
                             anchors.borrow_mut().insert(key.clone(), bounds);
                         }
-                        let bounds = navigation_content_bounds(
-                            bounds,
-                            scroll
-                                .as_ref()
-                                .map(ScrollHandle::offset)
-                                .unwrap_or_default(),
-                        );
+                        let bounds = navigation_content_bounds(bounds, scroll.as_ref());
                         if morphing {
                             regions.borrow_mut()[index + 1] = bounds;
                         } else {
@@ -646,7 +645,7 @@ impl Desktop {
                                     - px(2.)
                                     - theme::dimension("navigationIndicatorHeight"),
                             )
-                            .left(marker_x)
+                            .left_at(marker_x)
                             .w(marker_width)
                             .h(theme::dimension("navigationIndicatorHeight"))
                             .rounded(px(2.))
@@ -837,12 +836,7 @@ impl Desktop {
     ) -> AnyElement {
         let p = self.nav.palette;
         let navigation_at_top = self.navigation_at_top(window);
-        let compact_caption = caption::compact(window);
-        let window_brand = if compact_caption {
-            SharedString::from(argus_app::config::product_name())
-        } else {
-            argus_app::config::app_title().into()
-        };
+        let window_brand: SharedString = argus_app::config::app_title().into();
         let owner = cx.entity().downgrade();
         let height = theme::dimension("toolbarHeight");
         let start = div()
@@ -859,7 +853,7 @@ impl Desktop {
             .text_color(p.ink)
             // 24 px: a pixel master at every standard scaling
             // (24/30/36/42/48 device pixels, as on the taskbar).
-            .when(!compact_caption, |d| d.child(widgets::logo(24.)))
+            .child(widgets::logo(24.))
             .child(window_brand)
             .on_prepaint(track_title(
                 0,
@@ -893,9 +887,13 @@ impl Desktop {
             );
         if self.has_search() {
             let regions = *self.nav.toolbar_regions.borrow();
-            let left = regions[0].right() + px(8.);
-            // The row's 4 px inset before the caption buttons, and 8 px more.
-            let right = regions[2].right() - px(12.);
+            // The row's 4 px inset before the caption buttons, and 8 px more;
+            // right to left, the brand is on the right and they on the left.
+            let (left, right) = if gpui_kit::gpui::is_right_to_left_interface() {
+                (regions[2].left() + px(12.), regions[0].left() - px(8.))
+            } else {
+                (regions[0].right() + px(8.), regions[2].right() - px(12.))
+            };
             if right <= left {
                 // No room for the box: forget where it was drawn last.
                 self.nav.toolbar_regions.borrow_mut()[1] = Bounds::default();
@@ -923,14 +921,23 @@ impl Desktop {
                     .ceil()
                     + px(10. + 2. + 8.);
                 let hint = empty && !focused && width >= fit + hint_width;
-                // A Fluent text box (`.process.search input`): the control face with a
-                // stronger bottom edge; focused, a 2 px accent bottom on the raised
-                // layer; while it filters the list, it wears the accent.
+                // Short of room for the whole placeholder, the box says only
+                // what it is, and nothing once even that would be cut short.
+                let shown: Option<SharedString> = if width >= fit {
+                    Some(placeholder.clone())
+                } else {
+                    let short = label("shell.search.short");
+                    let room = theme::text_width(&short, theme::font(13.), window, cx).ceil()
+                        + px(34. + 12. + 2.);
+                    (room <= width).then(|| short.into())
+                };
+                // Search input: `Palette::control_face` with a stronger bottom
+                // edge; focused, a 2 px accent bottom on `Palette::layer_strong`;
+                // while filtering the list, tinted with `Palette::accent`.
                 let hover = p.control_hover;
                 let (border, background) = if filled {
                     (
                         p.accent.opacity(0.55),
-                        // `color-mix(in srgb, var(--accent) 9%, var(--control))`
                         theme::mix(p.control_face, p.accent, 0.09),
                     )
                 } else if focused {
@@ -955,11 +962,10 @@ impl Desktop {
                     .bg(background)
                     .when(!filled && !focused, |d| d.hover(move |s| s.bg(hover)))
                     .when(edge.is_none(), |d| d.child(widgets::control_edge(&p)))
-                    // The icon 10 px from the edge and the text 34 px inside it
-                    // (`.process.search > svg`, `padding-left: 34px`).
-                    .when(empty, |d| {
+                    // Icon sits 10 px from the left edge; text starts at 34 px.
+                    .when_some(shown.filter(|_| empty), |d, shown| {
                         d.child(widgets::placeholder(
-                            placeholder.clone(),
+                            shown,
                             px(34.),
                             if hint { hint_width } else { px(12.) },
                             &p,
@@ -1019,7 +1025,7 @@ impl Desktop {
                         .inset_0(),
                     )
                     .absolute()
-                    .left(centered.max(left).min(right - width))
+                    .left_at(centered.max(left).min(right - width))
                     .top((height - px(32.)) / 2.)
                     .w(width);
                 toolbar = toolbar.child(search);
@@ -1114,7 +1120,16 @@ impl Desktop {
                     .child(trailing),
             )
             .when_some(own_row, |d, controls| {
-                d.child(div().flex().pt(px(6.)).child(controls))
+                // A row too narrow for them all scrolls across, as the top
+                // tabs do, rather than cutting the last off at the edge.
+                d.child(
+                    div()
+                        .id("page-bar-controls")
+                        .flex()
+                        .pt(px(6.))
+                        .overflow_x_scroll()
+                        .child(controls),
+                )
             })
             .child(probe(1))
             .into_any_element()
@@ -1150,6 +1165,7 @@ impl Desktop {
                     })
                     .collect();
                 row.child(self.segments("process-view", views, cx))
+                    .child(self.featured_button(cx))
                     .child(self.visibility_controls(cx))
                     .child(self.details_button(cx))
             }
@@ -1312,6 +1328,15 @@ impl Desktop {
             let preference = visibility::preference(Page::Processes);
             let filtered = self.prefs.get::<bool>(preference, false);
             controls.push(MenuItem::separator());
+            let featured_only = self.featured_only();
+            controls.push(
+                MenuItem::new(
+                    label("processes.featured.showOnly"),
+                    FrontendAction::FeaturedOnly(!featured_only),
+                )
+                .icon("StarIcon")
+                .checked(featured_only),
+            );
             controls.push(
                 MenuItem::new(
                     label("processes.visibility.toggle"),
@@ -1331,18 +1356,6 @@ impl Desktop {
                     .submenu(controls),
             );
         }
-        if caption::compact(window) {
-            let on_top = self.keeps_on_top();
-            items.push(MenuItem::separator());
-            items.push(
-                MenuItem::new(
-                    label("shell.window.onTop"),
-                    FrontendAction::Preference(caption::KEEP_ON_TOP.into(), json!(!on_top)),
-                )
-                .icon("PinIcon")
-                .checked(on_top),
-            );
-        }
         if self.nav.page.is_list() {
             items.push(
                 MenuItem::new(
@@ -1356,6 +1369,15 @@ impl Desktop {
         if self.nav.page == Page::History {
             items.push(MenuItem::separator());
             items.extend(self.history_more_items());
+        }
+        if self.nav.page == Page::Processes {
+            items.push(
+                MenuItem::new(
+                    label("processes.featured.manage"),
+                    FrontendAction::Dialog("featured".into(), json!({})),
+                )
+                .icon("StarIcon"),
+            );
         }
         if self.nav.page == Page::Services {
             items.push(
@@ -1424,22 +1446,21 @@ impl Desktop {
     pub(in crate::frontend) fn has_search(&self) -> bool {
         self.nav.page.is_list()
     }
-    /// Whether the process page moves its controls into the "⋯" menu: in a
-    /// short, narrow window, or while the regular bar, as last measured at
-    /// this width and navigation, would leave the table less than one row.
+    /// Whether the process page moves its controls into the "⋯" menu: while
+    /// the regular bar, as last measured at this width and navigation, would
+    /// leave the table less than one row.
     pub(in crate::frontend) fn compact_process_toolbar(&self, window: &Window) -> bool {
         let viewport = window.viewport_size();
         self.nav.page == Page::Processes
-            && ((viewport.height < px(300.) && viewport.width < px(680.))
-                || self.process.regular_chrome.get().is_some_and(|chrome| {
-                    chrome.bar_width == self.page_bar_width(window)
-                        && chrome.top_navigation == self.navigation_at_top(window)
-                        && viewport.height - chrome.reserved_height
-                            < self.minimum_process_table_height()
-                }))
+            && self.process.regular_chrome.get().is_some_and(|chrome| {
+                chrome.bar_width == self.page_bar_width(window)
+                    && chrome.top_navigation == self.navigation_at_top(window)
+                    && viewport.height - chrome.reserved_height
+                        < self.minimum_process_table_height()
+            })
     }
 
-    /// Pages with controls of their own in the page bar (`.page-controls`).
+    /// Pages with controls of their own in the page bar.
     fn has_controls(&self, window: &Window) -> bool {
         if self.compact_process_toolbar(window) {
             return false;
@@ -1465,8 +1486,8 @@ impl Desktop {
                     != status.version.as_deref().unwrap_or_default()
             })
     }
-    /// The narrowest the search box gets: its placeholder and the room around
-    /// it (`--fit` in the interface's SearchBox), measured for the current face and size.
+    /// Minimum search box width: placeholder plus icon/padding, measured for
+    /// the current font face and size.
     fn search_fit(&self, window: &Window, cx: &App) -> Pixels {
         let placeholder = label(self.search_placeholder());
         let size = theme::font(13.);
@@ -1547,7 +1568,7 @@ impl Desktop {
             && regions[0].size.width > px(0.)
             && regions[1].size.width > px(0.)
         {
-            let overflow = regions[0].right() - (regions[1].right() - px(BAR_INSET));
+            let overflow = trailing_overflow(regions[0], regions[1]);
             if overflow > px(0.5) && state.level < OWN_ROW {
                 let need = room + overflow;
                 let mut level = state.level;
@@ -1680,7 +1701,7 @@ impl Desktop {
     pub(in crate::frontend) fn statusbar(
         &self,
         compact: bool,
-        narrow: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.nav.palette;
@@ -1697,13 +1718,17 @@ impl Desktop {
             // One line (`height: 1lh`): figures that do not fit drop out whole.
             .h(px(17.) + theme::text_growth(12., 1.4))
             .overflow_hidden()
-            .gap_x(px(20.));
+            // The first line holds this much at least, a line high, so that
+            // the first figure too wraps out of sight when it does not fit
+            // rather than being cut off; the space between figures is theirs
+            // to keep it off the line's start.
+            .child(div().w(px(0.)).h_full());
         let cached = super::units::ByteUnit::current().figure(
             sys.map_or(0., |s| s.cached as f64),
             super::units::GIGA,
             1,
         );
-        for (key, value) in [
+        for (index, (key, value)) in [
             (
                 "shell.status.threads",
                 theme::count(sys.map_or(0., |s| f64::from(s.thread_count))),
@@ -1721,11 +1746,15 @@ impl Desktop {
                 "shell.status.uptime",
                 status_uptime(sys.map_or(0., |s| s.uptime_ms as f64) / 1000.),
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             figures = figures.child(
                 div()
                     .flex()
                     .gap_1()
+                    .when(index > 0, |figure| figure.pl(px(20.)))
                     .whitespace_nowrap()
                     .child(label(key))
                     .child(div().text_color(p.muted).child(value)),
@@ -1748,7 +1777,12 @@ impl Desktop {
         } else {
             badge_color.opacity(0.4)
         };
-        let hint = label(&format!("shell.elevation.{privilege}Hint"));
+        let hint = label(&format!("settings.about.{privilege}"));
+        let order_held = self.table_chrome.held_order
+            && self.table_chrome.pointer_in_table
+            && self.hover_holds_order()
+            && !self.paused;
+        let narrow = self.statusbar_narrow(privilege, order_held, window, cx);
         div()
             .pt(px(if compact { 0. } else { 6. }))
             .pb(px(if compact { 1. } else { 8. }))
@@ -1761,44 +1795,40 @@ impl Desktop {
             .text_color(p.faint)
             .whitespace_nowrap()
             .child(version)
-            .child(figures)
-            .when(
-                self.table_chrome.held_order
-                    && self.table_chrome.pointer_in_table
-                    && self.hover_holds_order()
-                    && !self.paused,
-                |d| {
-                    // A badge in the accent, as the privilege badge beside it;
-                    // the pointer, not the pause button beside it.
-                    d.child(
-                        div()
-                            .id("order-held")
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .h(px(20.))
-                            .my(px(-2.))
-                            .px(px(8.))
-                            .border_1()
-                            .border_color(p.accent.opacity(0.4))
-                            .bg(p.accent.opacity(0.08))
-                            .rounded_full()
-                            .text_color(p.accent)
-                            .child(icon("PointerIcon", p.accent).size(px(12.)))
-                            .when(!narrow, |badge| {
-                                badge.child(label("shell.status.orderHeld"))
-                            })
-                            .tooltip(|window, cx| {
-                                widgets::wrapping_tooltip(
-                                    label("shell.status.orderHeldHint").into(),
-                                    px(320.),
-                                    window,
-                                    cx,
-                                )
-                            }),
-                    )
-                },
-            )
+            // The figures make way first: none come back into the room the
+            // narrow bar leaves.
+            .child(if narrow { div().flex_1() } else { figures })
+            .when(order_held, |d| {
+                // A badge in the accent, as the privilege badge beside it;
+                // the pointer, not the pause button beside it.
+                d.child(
+                    div()
+                        .id("order-held")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .h(px(20.))
+                        .my(px(-2.))
+                        .px(px(8.))
+                        .border_1()
+                        .border_color(p.accent.opacity(0.4))
+                        .bg(p.accent.opacity(0.08))
+                        .rounded_full()
+                        .text_color(p.accent)
+                        .child(icon("PointerIcon", p.accent).size(px(12.)))
+                        .when(!narrow, |badge| {
+                            badge.child(label("shell.status.orderHeld"))
+                        })
+                        .tooltip(|window, cx| {
+                            widgets::wrapping_tooltip(
+                                label("shell.status.orderHeldHint").into(),
+                                px(320.),
+                                window,
+                                cx,
+                            )
+                        }),
+                )
+            })
             .child(self.refresh_control(narrow, cx))
             .child(
                 div()
@@ -1821,6 +1851,61 @@ impl Desktop {
             )
             .into_any_element()
     }
+    /// Whether the status bar keeps only the icons of its badges and of the
+    /// refresh control, closer together: while the page column is narrower
+    /// than the bar with their names (the figures drop out whole first).
+    /// Measured from the text, so that it does not change between frames.
+    fn statusbar_narrow(
+        &self,
+        privilege: &str,
+        order_held: bool,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let size = theme::font(12.);
+        let text = |text: &str| theme::text_width(text, size, window, cx).ceil();
+        // An outlined badge's insets and border, with an icon and a gap
+        // before its name.
+        let badge = px(8. * 2. + 2.);
+        let named = badge + px(12. + 5.);
+        let lead = match self.update_button() {
+            Some(updates) => named + text(&update_texts(updates).0),
+            None => badge + text(&self.version_text()),
+        };
+        // The border; the reading's insets, dot, gaps and chevron; the
+        // divider; the pause button.
+        let refresh = px(2. + (7. + 6. + 6. + 6. + 12. + 6.) + 1. + (6. + 12. + 6.))
+            + text(&self.refresh_reading());
+        let privilege = named + text(&label(&format!("shell.elevation.{privilege}")));
+        // The version, the figures, the refresh control and the privilege.
+        let mut need = px(16. * 2. + 20. * 3.) + lead + refresh + privilege;
+        if order_held {
+            need += px(20.) + named + text(&label("shell.status.orderHeld"));
+        }
+        need > self.page_bar_width(window)
+    }
+    /// The version in the status bar: a test build's commit count with it.
+    fn version_text(&self) -> String {
+        let build = self.shown_version();
+        let short = match build.split_once('+') {
+            Some((release, meta)) => {
+                format!("{release}+{}", meta.split('.').next().unwrap_or(meta))
+            }
+            None => build.to_owned(),
+        };
+        tr!("shell.status.version", version = short)
+    }
+    /// The refresh control's reading: the rate, or that sampling is paused.
+    fn refresh_reading(&self) -> String {
+        if self.paused {
+            tr!("shell.status.paused")
+        } else {
+            tr!(
+                "shell.status.interval",
+                seconds = crate::regional::seconds(self.interval)
+            )
+        }
+    }
     /// The version, a test build's commit count with it (the hash is in the
     /// tooltip): it opens this version's notes, and copies the full version
     /// on a right click.
@@ -1828,12 +1913,6 @@ impl Desktop {
         let p = self.nav.palette;
         let build = self.shown_version().to_owned();
         let copied = build.clone();
-        let short = match build.split_once('+') {
-            Some((release, meta)) => {
-                format!("{release}+{}", meta.split('.').next().unwrap_or(meta))
-            }
-            None => build.clone(),
-        };
         let version_hint = tr!(
             "shell.status.versionHint",
             version = build,
@@ -1854,7 +1933,7 @@ impl Desktop {
             .active(move |s| s.bg(p.press))
             .accessibility_label(version_hint.clone())
             .tooltip(move |window, cx| widgets::tooltip(version_hint.clone(), window, cx))
-            .child(tr!("shell.status.version", version = short))
+            .child(self.version_text())
             .when(self.options.test, |d| {
                 d.child(anchor_probe("version-badge", self.nav.anchors.clone()))
             })
@@ -1880,40 +1959,8 @@ impl Desktop {
     fn update_badge(&self, updates: &UpdateStatus, cx: &mut Context<Self>) -> AnyElement {
         let p = self.nav.palette;
         let version = updates.version.clone().unwrap_or_default();
-        // The share received, once the installer's size is known.
-        let progress = updates
-            .total
-            .filter(|total| *total > 0)
-            .map(|total| (updates.received as f64 / total as f64).clamp(0., 1.));
-        let (title, hint) = match updates.state {
-            UpdatePhase::Downloading => (
-                match progress {
-                    Some(progress) => tr!(
-                        "settings.update.status.downloadingPercent",
-                        version = version,
-                        percent = (progress * 100.).floor() as u64
-                    ),
-                    None => tr!("settings.update.status.downloading", version = version),
-                },
-                tr!("updates.button.downloadingTitle", version = version),
-            ),
-            UpdatePhase::Available => (
-                tr!("updates.badge.available", version = version),
-                tr!("updates.button.availableTitle", version = version),
-            ),
-            // Of the rest, only a ready update has a button (`update_button`).
-            UpdatePhase::Ready
-            | UpdatePhase::Disabled
-            | UpdatePhase::Idle
-            | UpdatePhase::Checking
-            | UpdatePhase::UpToDate
-            | UpdatePhase::Installing
-            | UpdatePhase::Error => (
-                tr!("updates.badge.ready", version = version),
-                tr!("updates.button.title", version = version),
-            ),
-        };
-        let progress = progress.unwrap_or(0.);
+        let (title, hint) = update_texts(updates);
+        let progress = update_progress(updates).unwrap_or(0.);
         let filled = updates.state != UpdatePhase::Downloading;
         let color = if filled { p.on_accent } else { p.ink };
         Button::new("update-status")
@@ -1987,14 +2034,7 @@ impl Desktop {
         });
         let pause_tip = format!("{pause}\n{}", label("shell.status.holdHint"));
         let rate = label("shell.interval.label");
-        let reading = if paused {
-            tr!("shell.status.paused")
-        } else {
-            tr!(
-                "shell.status.interval",
-                seconds = crate::regional::seconds(self.interval)
-            )
-        };
+        let reading = self.refresh_reading();
         div()
             .id("status-rate")
             .relative()
@@ -2088,9 +2128,9 @@ impl Desktop {
                     }
                 });
                 let ending = desktop.clone();
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-                        let _ = ending.update(cx, |this, cx| this.end_drag(cx));
+                        let _ = ending.update(cx, |this, cx| this.end_drag(window, cx));
                     }
                 });
             },
@@ -2099,7 +2139,8 @@ impl Desktop {
         .size_0()
     }
     /// Ends a splitter drag and keeps the width it left.
-    fn end_drag(&mut self, cx: &mut Context<Self>) {
+    fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_picker_drag(window, cx);
         if let Some((kind, _, _)) = self.nav.drag.take() {
             if kind == "details" {
                 self.prefs.set("detailsWidth", self.process.details_width);
@@ -2117,26 +2158,34 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(drag) = self.overlay.color_picker.and_then(|open| open.drag) {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.commit_picker_drag(window, cx);
+            } else {
+                self.update_from_pointer(drag, event.position, window, cx);
+            }
+            return;
+        }
         // A release can come before the listeners above are painted (a click
         // within one frame); a move without the button means it came.
         if self.nav.drag.is_some() && event.pressed_button != Some(MouseButton::Left) {
-            self.end_drag(cx);
+            self.end_drag(window, cx);
             return;
         }
         if let Some((kind, origin, start)) = &self.nav.drag {
             if kind == "details" {
                 self.process.details_width = Self::clamp_details_width(
-                    *start - f32::from(event.position.x - origin.x),
+                    *start - mirror::logical_x(event.position.x - origin.x),
                     window,
                 );
                 cx.notify();
             } else if kind == "perf-sidebar" {
                 self.perf.sidebar_width =
-                    (*start + f32::from(event.position.x - origin.x)).clamp(200., 440.);
+                    (*start + mirror::logical_x(event.position.x - origin.x)).clamp(200., 440.);
                 cx.notify();
             } else if kind == "nav" {
                 self.nav.nav_width =
-                    Self::clamp_nav_width(*start + f32::from(event.position.x - origin.x));
+                    Self::clamp_nav_width(*start + mirror::logical_x(event.position.x - origin.x));
                 cx.notify();
             }
         }
@@ -2151,7 +2200,7 @@ impl Render for Desktop {
             .render_count
             .set(self.nav.render_count.get().wrapping_add(1));
         if std::mem::take(&mut self.nav.page_enter_pending) {
-            // As a CSS animation: it starts when first drawn, after the switch's work.
+            // Start the entrance motion on first paint, after page-switch work finishes.
             self.nav.page_switched = Instant::now();
             self.hold_entrance(window, cx);
         }
@@ -2193,7 +2242,7 @@ impl Render for Desktop {
         } else {
             px(0.)
         };
-        let footer = self.statusbar(compact_process, caption::compact(window), cx);
+        let footer = self.statusbar(compact_process, window, cx);
         let body = div()
             .flex_1()
             .min_h_0()
@@ -2243,7 +2292,10 @@ impl Render for Desktop {
             .on_drop(cx.listener(Self::accept_dropped_files))
             // Before any text input, which then takes over from it.
             .children(composer)
-            .when(self.nav.drag.is_some(), |d| d.child(self.drag_capture(cx)))
+            .when(
+                self.nav.drag.is_some() || self.overlay.color_picker.is_some(),
+                |d| d.child(self.drag_capture(cx)),
+            )
             // First, so its press and wheel listeners precede the page's.
             .child(self.table_chrome.tip_layer.clone())
             .child(toolbar)
@@ -2280,9 +2332,24 @@ impl Render for Desktop {
     }
 }
 
-fn navigation_content_bounds(mut entry: Bounds<Pixels>, scroll: Point<Pixels>) -> Bounds<Pixels> {
-    entry.origin.x -= scroll.x;
-    entry.origin.y -= scroll.y;
+fn navigation_content_bounds(
+    entry: Bounds<Pixels>,
+    scroll: Option<&ScrollHandle>,
+) -> Bounds<Pixels> {
+    scroll.map_or(entry, |scroll| {
+        unscrolled(entry, scroll.offset(), scroll.is_mirrored())
+    })
+}
+
+/// `entry` where it lies unscrolled, painted at `offset` by a scroller whose
+/// children are `mirrored`: they move the other way then.
+fn unscrolled(mut entry: Bounds<Pixels>, offset: Point<Pixels>, mirrored: bool) -> Bounds<Pixels> {
+    if mirrored {
+        entry.origin.x += offset.x;
+    } else {
+        entry.origin.x -= offset.x;
+    }
+    entry.origin.y -= offset.y;
     entry
 }
 
@@ -2349,6 +2416,17 @@ fn track_title(
     }
 }
 
+/// How far the page bar's end controls `trailing` reach past the bar's end
+/// inset: past its right edge, or its left edge in a right-to-left
+/// interface, where they end the row on the left.
+fn trailing_overflow(trailing: Bounds<Pixels>, bar: Bounds<Pixels>) -> Pixels {
+    if gpui_kit::gpui::is_right_to_left_interface() {
+        bar.left() + px(BAR_INSET) - trailing.left()
+    } else {
+        trailing.right() - (bar.right() - px(BAR_INSET))
+    }
+}
+
 /// Measures the page bar's end controls and the bar (`fit_toolbar`), and its
 /// drag stretch for tests. Another page's controls move them on its first
 /// frame: the bar steps to another level (and the desktop draws again) only
@@ -2375,7 +2453,7 @@ fn track_bar(
             let [trailing, bar, _] = *regions.borrow();
             if trailing.size.width > px(0.)
                 && bar.size.width > px(0.)
-                && trailing.right() - (bar.right() - px(BAR_INSET)) > px(0.5)
+                && trailing_overflow(trailing, bar) > px(0.5)
             {
                 window.defer_presentation_until_layout();
             }
@@ -2419,9 +2497,50 @@ pub(in crate::frontend) fn status_uptime(seconds: f64) -> String {
     }
 }
 
+/// The share of an update received, once the installer's size is known.
+fn update_progress(updates: &UpdateStatus) -> Option<f64> {
+    updates
+        .total
+        .filter(|total| *total > 0)
+        .map(|total| (updates.received as f64 / total as f64).clamp(0., 1.))
+}
+
+/// The update badge's text and its tooltip.
+fn update_texts(updates: &UpdateStatus) -> (String, String) {
+    let version = updates.version.clone().unwrap_or_default();
+    match updates.state {
+        UpdatePhase::Downloading => (
+            match update_progress(updates) {
+                Some(progress) => tr!(
+                    "settings.update.status.downloadingPercent",
+                    version = version,
+                    percent = (progress * 100.).floor() as u64
+                ),
+                None => tr!("settings.update.status.downloading", version = version),
+            },
+            tr!("updates.button.downloadingTitle", version = version),
+        ),
+        UpdatePhase::Available => (
+            tr!("updates.badge.available", version = version),
+            tr!("updates.button.availableTitle", version = version),
+        ),
+        // Of the rest, only a ready update has a button (`update_button`).
+        UpdatePhase::Ready
+        | UpdatePhase::Disabled
+        | UpdatePhase::Idle
+        | UpdatePhase::Checking
+        | UpdatePhase::UpToDate
+        | UpdatePhase::Installing
+        | UpdatePhase::Error => (
+            tr!("updates.badge.ready", version = version),
+            tr!("updates.button.title", version = version),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod navigation_marker_tests {
-    use super::navigation_content_bounds;
+    use super::unscrolled;
     use gpui_kit::gpui::{Bounds, point, px, size};
 
     #[test]
@@ -2440,9 +2559,15 @@ mod navigation_marker_tests {
             point(px(-45.), px(0.)),
         ] {
             let painted = Bounds::new(fixed.origin + offset, fixed.size);
-            let content = navigation_content_bounds(painted, offset);
+            let content = unscrolled(painted, offset, false);
             assert_eq!(content, fixed);
             assert_eq!(content.center() + offset, painted.center());
+            // Mirrored, the same offset moved it the other way.
+            let painted = Bounds::new(
+                point(fixed.left() - offset.x, fixed.top() + offset.y),
+                fixed.size,
+            );
+            assert_eq!(unscrolled(painted, offset, true), fixed);
         }
     }
 }

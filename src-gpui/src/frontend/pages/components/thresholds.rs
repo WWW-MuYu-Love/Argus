@@ -4,11 +4,13 @@
 //! metric with limits (`Metric::LIMITED`): its value now, coloured as the
 //! monitors colour it at once, its limits and its hold.
 use super::*;
-use crate::frontend::monitors::{Gauge, Level, MonitorPatch, metric_key, pair_level};
+use crate::frontend::monitors::{
+    Gauge, Level, MonitorPatch, metric_key, offered_anywhere, pair_level,
+};
 use crate::frontend::pages::settings::BODY_INDENT;
-use crate::frontend::widgets::{ButtonExt, Field};
+use crate::frontend::widgets::ButtonExt;
 use crate::settings::{LIMIT_HOLDS, Limit, ThresholdsPatch};
-use argus_view_logic::heat::{HIGH, LOW_BATTERY};
+use argus_view_logic::heat::{GPU_HOT, HIGH, LOW_BATTERY};
 use argus_view_logic::units::{ByteUnit, MEGA};
 use gpui_kit::base::ElementExt;
 
@@ -55,13 +57,23 @@ fn reading_part(name: impl IntoElement, now: impl IntoElement, name_width: f32) 
 /// ("温度"), as the monitors' readings are named on this page.
 fn reading_names(metric: Metric) -> (String, String) {
     let device = match metric {
-        Metric::Cpu | Metric::CpuTemperature => label("components.metrics.group.cpu"),
-        Metric::Memory => label("components.metrics.group.memory"),
-        Metric::Gpu | Metric::GpuTemperature | Metric::GpuMemory => {
-            label("components.metrics.group.gpu")
+        Metric::Cpu | Metric::CpuTemperature | Metric::CpuClock | Metric::CpuPower => {
+            label("components.metrics.group.cpu")
         }
-        Metric::DiskActive | Metric::DiskTemperature => label("components.metrics.group.disk"),
+        Metric::Memory | Metric::MemoryTemperature => label("components.metrics.group.memory"),
+        Metric::Gpu
+        | Metric::GpuTemperature
+        | Metric::GpuHotspot
+        | Metric::GpuMemoryTemperature
+        | Metric::GpuMemory
+        | Metric::GpuClock
+        | Metric::GpuPower
+        | Metric::GpuFan => label("components.metrics.group.gpu"),
+        Metric::Disk | Metric::DiskActive | Metric::DiskTemperature => {
+            label("components.metrics.group.disk")
+        }
         Metric::Network => label("components.metrics.group.network"),
+        Metric::BoardFan => label("components.metrics.group.board"),
         _ => label("components.metric.battery.name"),
     };
     let option = label(&format!("components.metric.{}.option", metric_key(metric)));
@@ -128,6 +140,9 @@ const ROW: f32 = 44.;
 enum Unit {
     Percent,
     Celsius,
+    Gigahertz,
+    Watts,
+    Rpm,
     /// Bytes a second, shown in megabytes or megabits a second.
     Rate,
 }
@@ -135,10 +150,16 @@ enum Unit {
 impl Unit {
     fn of(metric: Metric) -> Self {
         match metric {
-            Metric::CpuTemperature | Metric::GpuTemperature | Metric::DiskTemperature => {
-                Unit::Celsius
-            }
-            Metric::Network => Unit::Rate,
+            Metric::CpuTemperature
+            | Metric::MemoryTemperature
+            | Metric::GpuTemperature
+            | Metric::GpuHotspot
+            | Metric::GpuMemoryTemperature
+            | Metric::DiskTemperature => Unit::Celsius,
+            Metric::CpuClock | Metric::GpuClock => Unit::Gigahertz,
+            Metric::CpuPower | Metric::GpuPower => Unit::Watts,
+            Metric::GpuFan | Metric::BoardFan => Unit::Rpm,
+            Metric::Disk | Metric::Network => Unit::Rate,
             _ => Unit::Percent,
         }
     }
@@ -148,6 +169,9 @@ impl Unit {
         match self {
             Unit::Percent => 100.,
             Unit::Celsius => 150.,
+            Unit::Gigahertz => 20.,
+            Unit::Watts => 2000.,
+            Unit::Rpm => 20_000.,
             Unit::Rate => 1_000_000.,
         }
     }
@@ -174,20 +198,43 @@ fn box_key(metric: Metric, edge: Edge) -> String {
 fn built_in(metric: Metric) -> Option<f64> {
     match metric {
         Metric::Battery => Some(LOW_BATTERY),
-        Metric::DiskTemperature | Metric::Network => None,
+        Metric::GpuHotspot | Metric::GpuMemoryTemperature => Some(GPU_HOT),
+        Metric::DiskTemperature
+        | Metric::CpuClock
+        | Metric::CpuPower
+        | Metric::GpuClock
+        | Metric::GpuPower
+        | Metric::GpuFan
+        | Metric::BoardFan
+        | Metric::Disk
+        | Metric::Network => None,
         _ => Some(HIGH),
     }
 }
 
 /// What a rate's figure stands for, in bytes a second, and what it is
 /// called: megabytes as the byte units count them, or megabits.
-fn rate_scale(bits: bool) -> (f64, String) {
-    if bits {
+fn rate_scale(metric: Metric, network_bits: bool) -> (f64, String) {
+    if metric == Metric::Network && network_bits {
         (1_000_000. / 8., "Mbps".into())
     } else {
         let units = ByteUnit::current();
         (units.multiple(MEGA), units.rate_symbol(MEGA).to_string())
     }
+}
+
+fn ordered_critical(preferred: f64, high: Option<f64>, maximum: f64, falling: bool) -> Option<f64> {
+    let preferred = preferred.clamp(0., maximum);
+    let Some(high) = high else {
+        return Some(preferred);
+    };
+    let tenths = high * 10.;
+    let offered = if falling {
+        preferred.min((tenths.ceil() - 1.) / 10.)
+    } else {
+        preferred.max((tenths.floor() + 1.) / 10.)
+    };
+    (0. ..=maximum).contains(&offered).then_some(offered)
 }
 
 /// Whether a box's text changes the limit `set`: anything but the limit as
@@ -237,11 +284,11 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<super::super::section_rail::SectionCard> {
-        if self.monitors.threshold_rate_scale != Some(rate_scale(self.bits()).0) {
+        if self.monitors.threshold_rate_scales != Some(self.threshold_rate_scales()) {
             self.refill_limit_boxes(window, cx);
         }
         let body = self.threshold_table(window, cx);
-        let metric_terms = Metric::LIMITED.iter().flat_map(|&metric| {
+        let metric_terms = self.limited_metrics().into_iter().flat_map(|metric| {
             let (device, option) = reading_names(metric);
             [
                 label(&format!("components.metric.{}.name", metric_key(metric))),
@@ -260,6 +307,25 @@ impl Desktop {
         ]
     }
 
+    /// The metrics the table lists: those with limits, but for the readings
+    /// this computer does not report, unless one has limits set or a monitor
+    /// shows it.
+    fn limited_metrics(&self) -> Vec<Metric> {
+        let settings = &self.held.settings;
+        let chosen = |readings: &[Reading], metric: Metric| {
+            readings.iter().any(|reading| reading.metric == metric)
+        };
+        Metric::LIMITED
+            .into_iter()
+            .filter(|&metric| {
+                offered_anywhere(self.snapshot.as_deref(), metric)
+                    || self.set_limit(metric) != Limit::default()
+                    || chosen(&settings.desktop_monitor.metrics, metric)
+                    || chosen(&settings.taskbar_monitor.metrics, metric)
+            })
+            .collect()
+    }
+
     /// A metric's limits as set: the default (the built-in ones) when none.
     fn set_limit(&self, metric: Metric) -> Limit {
         self.held
@@ -271,9 +337,13 @@ impl Desktop {
             .unwrap_or_default()
     }
 
+    fn threshold_rate_scales(&self) -> [f64; 2] {
+        [Metric::Disk, Metric::Network].map(|metric| self.limit_scale(metric))
+    }
+
     fn limit_scale(&self, metric: Metric) -> f64 {
         match Unit::of(metric) {
-            Unit::Rate => rate_scale(self.bits()).0,
+            Unit::Rate => rate_scale(metric, self.bits()).0,
             _ => 1.,
         }
     }
@@ -298,23 +368,83 @@ impl Desktop {
         Ok(Some(figure * self.limit_scale(metric)))
     }
 
-    /// The critical limit offered as it is turned on.
-    fn offered_critical(&self, metric: Metric) -> f64 {
+    fn power_limit(&self, metric: Metric) -> Option<f64> {
+        let snap = self.snapshot.as_deref()?;
         match metric {
+            Metric::CpuPower => {
+                use argus_core::hardware::CpuMetricKind;
+                let sensors = snap.hardware.cpu_sensors.as_ref()?;
+                sensors
+                    .metrics
+                    .iter()
+                    .find(|m| m.kind == CpuMetricKind::Pl1Watts)
+                    .or_else(|| {
+                        sensors
+                            .metrics
+                            .iter()
+                            .find(|m| m.kind == CpuMetricKind::TdpWatts)
+                    })
+                    .map(|m| f64::from(m.value))
+                    .filter(|w| w.is_finite() && *w > 0.)
+            }
+            Metric::GpuPower => argus_view_logic::monitor_projection::main_gpu(&snap.hardware)
+                .and_then(|g| g.board_power_limit)
+                .map(f64::from)
+                .filter(|w| w.is_finite() && *w > 0.),
+            _ => None,
+        }
+    }
+
+    fn offered_high(&self, metric: Metric) -> f64 {
+        match metric {
+            Metric::CpuClock => 4.5,
+            Metric::GpuClock => 2.2,
+            Metric::CpuPower => self.power_limit(metric).map_or(65., |w| (w * 0.8).round()),
+            Metric::GpuPower => self.power_limit(metric).map_or(80., |w| (w * 0.8).round()),
+            Metric::GpuFan | Metric::BoardFan => 2500.,
+            Metric::Disk => 50. * self.limit_scale(metric),
+            Metric::Network => self.offered_rate(),
+            _ => built_in(metric).unwrap_or(HIGH),
+        }
+    }
+
+    /// The critical limit offered as it is turned on.
+    fn offered_critical(&self, metric: Metric) -> Option<f64> {
+        let high = self.set_limit(metric).high;
+        let preferred = match metric {
             Metric::Battery => 10.,
-            Metric::Network => {
-                self.set_limit(metric)
-                    .high
-                    .unwrap_or_else(|| self.offered_rate())
-                    * 4.
+            Metric::CpuClock => 5.2,
+            Metric::GpuClock => 2.6,
+            Metric::CpuPower | Metric::GpuPower => self.power_limit(metric).map_or_else(
+                || {
+                    if metric == Metric::CpuPower {
+                        85.
+                    } else {
+                        100.
+                    }
+                },
+                |w| (w * 0.95).round(),
+            ),
+            Metric::GpuFan | Metric::BoardFan => 3200.,
+            Metric::GpuHotspot | Metric::GpuMemoryTemperature => 105.,
+            Metric::Disk | Metric::Network => {
+                high.unwrap_or_else(|| self.offered_high(metric)) * 4.
             }
             _ => 95.,
-        }
+        };
+        let scale = self.limit_scale(metric);
+        ordered_critical(
+            preferred / scale,
+            high.or_else(|| built_in(metric)).map(|value| value / scale),
+            Unit::of(metric).most(),
+            metric == Metric::Battery,
+        )
+        .map(|value| value * scale)
     }
 
     /// The rate limit offered as it is turned on: 5 in the box's unit.
     fn offered_rate(&self) -> f64 {
-        5. * rate_scale(self.bits()).0
+        5. * self.limit_scale(Metric::Network)
     }
 
     fn save_limit(
@@ -363,9 +493,14 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let scale = self.limit_scale(Metric::Network);
-        let units_changed = self.monitors.threshold_rate_scale.replace(scale) != Some(scale);
+        let scales = self.threshold_rate_scales();
+        let old_scales = self.monitors.threshold_rate_scales.replace(scales);
         for metric in Metric::LIMITED {
+            let units_changed = match metric {
+                Metric::Disk => old_scales.is_none_or(|old| old[0] != scales[0]),
+                Metric::Network => old_scales.is_none_or(|old| old[1] != scales[1]),
+                _ => false,
+            };
             let set = self.set_limit(metric);
             for (edge, value) in [(Edge::High, set.high), (Edge::Critical, set.critical)] {
                 let typing = self
@@ -373,9 +508,33 @@ impl Desktop {
                     .inputs
                     .get(&box_key(metric, edge))
                     .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
-                if !typing || (metric == Metric::Network && units_changed) {
+                if !typing || units_changed {
                     let text = self.limit_text(metric, value);
                     self.fill_box(metric, edge, text, window, cx);
+                }
+            }
+        }
+    }
+
+    /// Roll back only the submitted text. A newer draft must survive the failed save.
+    pub(in crate::frontend) fn restore_limit_boxes(
+        &mut self,
+        previous: &crate::settings::Thresholds,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for metric in Metric::LIMITED {
+            let old = previous.limit(metric);
+            let set = self.set_limit(metric);
+            for (edge, before, after) in [
+                (Edge::High, old.high, set.high),
+                (Edge::Critical, old.critical, set.critical),
+            ] {
+                if before != after
+                    && let Some(input) = self.overlay.inputs.get(&box_key(metric, edge))
+                    && !edits(&input.read(cx).value(), before, self.limit_scale(metric))
+                {
+                    self.fill_box(metric, edge, self.limit_text(metric, after), window, cx);
                 }
             }
         }
@@ -480,14 +639,19 @@ impl Desktop {
             Edge::High => {
                 limit.high = match limit.high {
                     Some(_) => None,
-                    None => Some(self.offered_rate()),
+                    None => Some(self.offered_high(metric)),
                 };
                 limit.high
             }
             Edge::Critical => {
                 limit.critical = match limit.critical {
                     Some(_) => None,
-                    None => Some(self.offered_critical(metric)),
+                    None => {
+                        let Some(offered) = self.offered_critical(metric) else {
+                            return;
+                        };
+                        Some(offered)
+                    }
                 };
                 limit.critical
             }
@@ -534,13 +698,15 @@ impl Desktop {
     /// a line of notes with the button that puts back every limit.
     fn threshold_table(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.nav.palette;
-        let now = self.preview_gauges(&Metric::LIMITED.map(Reading::from));
+        let metrics = self.limited_metrics();
+        let readings = metrics.iter().copied().map(Reading::from);
+        let now = self.preview_gauges(&readings.collect::<Vec<_>>());
         // Room for the longest name: where it does not fit beside the
         // limits, every row's limits go on a line of their own (in some
         // languages already at the window's default width) rather than the
         // name being cut.
         let font = theme::font(13.);
-        let name_width = Metric::LIMITED.iter().fold(NAME, |width, metric| {
+        let name_width = metrics.iter().fold(NAME, |width, metric| {
             let (device, option) = reading_names(*metric);
             let text = theme::text_width(&device, font, window, cx)
                 + theme::text_width(&option, font, window, cx);
@@ -588,7 +754,7 @@ impl Desktop {
                 ],
                 compact,
             ));
-        let rows = Metric::LIMITED
+        let rows = metrics
             .iter()
             .zip(&now)
             .map(|(metric, gauge)| self.threshold_row(*metric, gauge, name_width, window, cx))
@@ -671,7 +837,10 @@ impl Desktop {
         let unit = match Unit::of(metric) {
             Unit::Percent => "%".to_owned(),
             Unit::Celsius => "°C".to_owned(),
-            Unit::Rate => rate_scale(self.bits()).1,
+            Unit::Gigahertz => "GHz".to_owned(),
+            Unit::Watts => "W".to_owned(),
+            Unit::Rpm => "RPM".to_owned(),
+            Unit::Rate => rate_scale(metric, self.bits()).1,
         };
         // A battery is low (high) going down.
         let below = metric == Metric::Battery;
@@ -715,12 +884,11 @@ impl Desktop {
         let high = self.limit_cell(
             metric,
             Edge::High,
-            // Only a rate's high limit can be off.
-            (metric == Metric::Network).then_some(set.high.is_some()),
+            (built_in(metric).is_none() && metric != Metric::DiskTemperature)
+                .then_some(set.high.is_some()),
             match metric {
                 Metric::DiskTemperature => label("components.thresholds.reported"),
-                Metric::Network => self.limit_text(metric, Some(self.offered_rate())),
-                _ => self.limit_text(metric, built_in(metric)),
+                _ => self.limit_text(metric, Some(self.offered_high(metric))),
             },
             below,
             &unit,
@@ -731,7 +899,7 @@ impl Desktop {
             metric,
             Edge::Critical,
             Some(set.critical.is_some()),
-            self.limit_text(metric, Some(self.offered_critical(metric))),
+            self.limit_text(metric, self.offered_critical(metric)),
             below,
             &unit,
             window,
@@ -835,6 +1003,7 @@ impl Desktop {
                     Edge::High => "components.thresholds.high",
                     Edge::Critical => "components.thresholds.critical",
                 }))
+                .inert(!on && placeholder.is_empty())
                 .child(self.check_box(on, false))
                 .child(crate::frontend::layout::anchor_probe(
                     format!("{key}-on"),
@@ -847,7 +1016,6 @@ impl Desktop {
         let field = self.text_field(
             &input,
             widgets::input(&input).disabled(!enabled),
-            Field::Boxed,
             placeholder.into(),
             enabled,
             window,
@@ -907,7 +1075,28 @@ fn table_width(width: f32, compact: bool, scale: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{edits, written_limit};
+    use super::{Metric, edits, ordered_critical, rate_scale, written_limit};
+
+    #[test]
+    fn disk_thresholds_keep_byte_units_when_network_uses_bits() {
+        assert_eq!(
+            rate_scale(Metric::Disk, true),
+            rate_scale(Metric::Disk, false)
+        );
+        assert_eq!(rate_scale(Metric::Network, true), (125_000., "Mbps".into()));
+    }
+
+    #[test]
+    fn suggested_critical_thresholds_keep_the_warning_range() {
+        assert_eq!(ordered_critical(5.2, Some(6.), 20., false), Some(6.1));
+        assert_eq!(
+            ordered_critical(3200., Some(4000.), 20_000., false),
+            Some(4000.1)
+        );
+        assert_eq!(ordered_critical(10., Some(8.), 100., true), Some(7.9));
+        assert_eq!(ordered_critical(5.2, Some(20.), 20., false), None);
+        assert_eq!(ordered_critical(10., Some(0.), 100., true), None);
+    }
 
     #[test]
     fn compact_table_stays_compact_after_reclaiming_the_indent() {

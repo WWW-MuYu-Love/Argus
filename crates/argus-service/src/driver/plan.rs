@@ -1,16 +1,22 @@
 use windows::Win32::Foundation::{NTSTATUS, RtlNtStatusToDosError};
-use windows::Win32::System::Services::{SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS};
+use windows::Win32::System::Services::{
+    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOPPED,
+};
 
-use super::package;
 use super::probe::{Inspection, inspect_current_with_trace, open};
-use super::{MIN_DEVICE_VERSION, NOT_READY, REBOOT_REQUIRED};
+use super::{MIN_DEVICE_VERSION, MISSING_DRIVER_IMAGE, NOT_READY, REBOOT_REQUIRED};
+use super::{legacy, package};
 use crate::util::{self, Result};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Plan {
     Ready,
     Start,
     Install,
+    /// A stopped service whose registered driver image (or an intermediate
+    /// folder below the verified protected root) is missing on disk: run
+    /// the official setup to restore it.
+    RepairMissingImage,
     /// A compatible driver whose `Root\PawnIO` node is gone: official
     /// uninstall, then install, recreates it.
     Reinstall,
@@ -43,6 +49,26 @@ pub(super) fn missing_node_plan(
     }
 }
 
+/// A stopped registration whose driver image is missing on disk can be
+/// repaired by running the official setup, which rewrites `ImagePath` to
+/// DriverStore. A driver still loaded in memory is not overwritten while
+/// its disk image is gone.
+pub(super) fn missing_image_plan(state: SERVICE_STATUS_CURRENT_STATE) -> Result<Plan> {
+    if state == SERVICE_STOPPED {
+        Ok(Plan::RepairMissingImage)
+    } else {
+        Err(MISSING_DRIVER_IMAGE)
+    }
+}
+
+pub(super) fn start_precheck(plan: Plan) -> Result<()> {
+    match plan {
+        Plan::Ready | Plan::Start => Ok(()),
+        Plan::RepairMissingImage => Err(MISSING_DRIVER_IMAGE),
+        Plan::Install | Plan::Reinstall | Plan::MigrateLegacy => Err(NOT_READY),
+    }
+}
+
 pub(super) fn package_version() -> Option<(u32, u32, u32, u32)> {
     parse_version(package::version())
 }
@@ -67,7 +93,10 @@ pub(super) fn finish_preparation(
     if plan == Plan::Ready {
         return Ok(());
     }
-    if matches!(plan, Plan::Install | Plan::Reinstall | Plan::MigrateLegacy) {
+    if matches!(
+        plan,
+        Plan::Install | Plan::RepairMissingImage | Plan::Reinstall | Plan::MigrateLegacy
+    ) {
         install()?;
     }
     start()
@@ -101,16 +130,40 @@ pub(super) fn reuse_or_inspect(
     }
 }
 
+/// Check before UAC/download and again under the setup lock. A running
+/// device and a start-only plan never depend on the uninstall registry.
+pub(super) fn check_registration(
+    plan: Plan,
+    read: impl FnOnce() -> legacy::Registration,
+) -> Result<Plan> {
+    if !matches!(
+        plan,
+        Plan::Install | Plan::Reinstall | Plan::RepairMissingImage
+    ) {
+        return Ok(plan);
+    }
+    match read() {
+        Ok(Some(v)) if Some(v) > package_version() => Err(super::NEWER_INSTALLED),
+        // Missing node: never start with an uninstall on unverifiable data.
+        // Setup itself can restore a missing DisplayVersion. For other
+        // errors allow setup to inspect the registration, but never remove
+        // it without a validated version on an actual 183.
+        Err(_) if plan == Plan::Reinstall => Ok(Plan::Install),
+        _ => Ok(plan),
+    }
+}
+
 pub(super) fn current_plan() -> Result<Plan> {
     let Some(service) = util::stage(
         "PawnIO OpenServiceW",
         open(SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS),
     )?
     else {
-        return Ok(Plan::Install);
+        return check_registration(Plan::Install, legacy::registration);
     };
     let mut trace = Inspection::default();
-    let result = inspect_current_with_trace(&service, &mut trace);
+    let result = inspect_current_with_trace(&service, &mut trace)
+        .and_then(|plan| check_registration(plan, legacy::registration));
     if let Err(code) = &result {
         argus_core::diagnostics::warn(
             "PawnIO precheck failed",
@@ -173,13 +226,16 @@ pub(super) fn install_or_repair(
     pinned: Option<(u32, u32, u32, u32)>,
 ) -> Result<()> {
     match install() {
-        Err(ALREADY_INSTALLED)
-            if registered()
-                .is_some_and(|version| pinned.is_some_and(|pinned| version <= pinned)) =>
-        {
-            uninstall()?;
-            install()
-        }
-        result => result,
+        Err(ALREADY_INSTALLED) => {}
+        result => return result,
     }
+    match (registered(), pinned) {
+        (Some(version), Some(limit)) if version > limit => return Err(super::NEWER_INSTALLED),
+        (Some(_), Some(_)) => uninstall()?,
+        _ => return Err(super::INSTALL_CONFLICT),
+    }
+    install().map_err(|code| match code {
+        ALREADY_INSTALLED => super::INSTALL_CONFLICT,
+        other => other,
+    })
 }

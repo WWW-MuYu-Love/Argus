@@ -27,10 +27,11 @@ fn column_lines<'a>(values: impl Iterator<Item = &'a str>, missing: &str) -> Opt
         .then(|| values.join("\n"))
 }
 
-/// The keys of the rows a pick can take: the list's rows less its headings.
+/// The keys of the rows a pick can take: the list's rows less its headings
+/// and windows, which stand for no process.
 fn pickable(rows: &[Row]) -> Vec<&str> {
     rows.iter()
-        .filter(|row| row.section.is_none())
+        .filter(|row| row.section.is_none() && row.window().is_none())
         .map(|row| row.key.as_str())
         .collect()
 }
@@ -62,7 +63,7 @@ pub(super) fn named<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> String
 
 impl Desktop {
     /// The process page's selected row.
-    fn process_focus(&self) -> Option<&str> {
+    pub(super) fn process_focus(&self) -> Option<&str> {
         self.process
             .selected
             .get(&Page::Processes)
@@ -124,8 +125,17 @@ impl Desktop {
         if self.nav.page != Page::Processes {
             return;
         }
-        let focus = self.process_focus().map(str::to_owned);
         let order = pickable(&self.process.rows);
+        // A window is never picked: a pick from one starts afresh.
+        if let Pick::Toggle(key) | Pick::Range(key, _) = &pick
+            && !order.contains(&key.as_str())
+        {
+            return;
+        }
+        let focus = self
+            .process_focus()
+            .filter(|key| order.contains(key))
+            .map(str::to_owned);
         let next = match &pick {
             Pick::Toggle(key) => self.process.picks.toggle(focus.as_deref(), key),
             Pick::Range(key, add) => self
@@ -134,9 +144,7 @@ impl Desktop {
                 .range(focus.as_deref(), &order, key, *add),
             Pick::All => self.process.picks.all(focus.as_deref(), &order),
         };
-        // A click that picks is never the first of a click that deselects.
-        self.process.deselect_due = None;
-        self.process.last_select = None;
+        self.process.details_hold = None;
         match &next {
             Some(key) => {
                 self.process.selected.insert(Page::Processes, key.clone());
@@ -257,7 +265,11 @@ impl Desktop {
             .danger(),
             MenuItem::separator(),
         ];
-        items.extend(Self::batch_items(&members, &args, identity_ready));
+        let hybrid = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| super::menus::hybrid_cpu(&snapshot.hardware.cpu));
+        items.extend(Self::batch_items(&members, &args, identity_ready, hybrid));
         items.push(MenuItem::separator());
         let lines = |text: &dyn Fn(&Row) -> Option<String>| Self::picked_lines(&rows, text);
         let copy = |name: &str, value: String, what: &'static str| {
@@ -309,16 +321,7 @@ impl Desktop {
                 &label("format.missing"),
             );
             let disabled = value.is_none();
-            copies.push(
-                MenuItem::new(
-                    tr!("processes.menu.copyColumn", column = name),
-                    FrontendAction::CopyAs(
-                        value.unwrap_or_default(),
-                        tr!("processes.menu.columnWhat", column = name),
-                    ),
-                )
-                .disabled(disabled),
-            );
+            list_copy::add_column(&mut copies, name, value.unwrap_or_default(), disabled);
         }
         copies.push(MenuItem::separator());
         // Each row's details are put together only if this is chosen.

@@ -44,6 +44,8 @@ use crate::paths::PathResolver;
 use crate::util::{OwnedHandle, filetime_ticks};
 #[cfg(windows)]
 use crate::webview::{self, Instance};
+#[cfg(windows)]
+use crate::work_units::{self, SubprocessInfo, SubprocessRole, WorkUnitTracker};
 
 /// A process instance's cumulative counters, whose differences between two
 /// samples give its rates. Kept for every process, so the optional columns
@@ -175,6 +177,7 @@ pub(super) fn kernel_process(pid: u32, parent: u32, name: &str, has_path: bool) 
 
 #[cfg(windows)]
 pub(super) struct Tracked {
+    first_seen: Instant,
     sequence_number: Option<u64>,
     instance_key: Option<Arc<str>>,
     seen: bool,
@@ -196,15 +199,41 @@ pub(super) struct Tracked {
     efficiency: bool,
     io_priority: Option<super::priority::IoPriority>,
     memory_priority: Option<super::priority::MemoryPriority>,
+    cpu_sets: Option<super::cpu_sets::CpuSets>,
     web_view: Option<Box<webview::State>>,
+    /// Parsed once from `facts.command_line` (`None` until a command line arrives).
+    cmd_role: Option<Option<SubprocessRole>>,
+    /// Cached subprocess info shared across unchanged snapshots.
+    subprocess: Option<Arc<SubprocessInfo>>,
     package: Option<Box<Package>>,
+    /// Marked critical (`category::critical`), read on the instance's first
+    /// `CRITICAL_READS` samples: a service host marks itself as it starts
+    /// its services, after the first sample may have seen it.
+    critical: bool,
+    critical_reads: u8,
+    /// Its path is one Task Manager lists under "Windows processes"; None
+    /// until the path is known.
+    core_listed: Option<bool>,
+    /// The package its executable is installed in, for an instance without a
+    /// query handle to read its identity with (`package::installed_in`);
+    /// None until the path is known.
+    installed_package: Option<Option<Arc<str>>>,
 }
+
+#[cfg(windows)]
+const CRITICAL_READS: u8 = 10;
 
 /// A packaged app's process: its identity, then the app once resolved.
 #[cfg(windows)]
 struct Package {
     identity: Identity,
+    /// `identity.full_name`, shared by every snapshot's row.
+    full_name: Arc<str>,
     app: Option<Arc<AppMeta>>,
+    /// `identity.aumid`, until the shell turns out not to know the app (each
+    /// package's Runtime Broker has an ID of its own); kept while the name is
+    /// pending, as most IDs are apps'.
+    app_id: Option<Arc<str>>,
     /// The app's name if this process is the app's own executable.
     own_name: Option<Arc<str>>,
     /// While the app's name is pending, the process shows its executable's
@@ -241,6 +270,7 @@ pub struct ProcessTracker {
     pub(super) path_candidates: HashMap<(u32, NtBirthTicks), (Arc<str>, Instant)>,
     meta: Arc<MetaStore>,
     facts: Option<facts::Reader>,
+    work_units: WorkUnitTracker,
     last_instant: Option<Instant>,
     last_aligned: bool,
     last_systime: i64,
@@ -273,6 +303,7 @@ impl ProcessTracker {
             path_candidates: HashMap::new(),
             meta,
             facts: facts::Reader::new(),
+            work_units: WorkUnitTracker::new(),
             last_instant: None,
             last_aligned: false,
             last_systime: 0,
@@ -309,6 +340,15 @@ impl ProcessTracker {
         self.counted.map(|(started, _)| started)
     }
 
+    /// The instance the latest accepted snapshot listed with this PID, and
+    /// whether its query handle is held, which keeps the PID its own. Handles
+    /// are opened and released only in `sample`.
+    pub(crate) fn instance(&self, pid: u32) -> Option<(NtBirthTicks, bool, Instant)> {
+        let created = *self.by_pid.get(&pid)?;
+        let entry = self.tracked.get(&(pid, created))?;
+        Some((created, entry.handle.is_some(), entry.first_seen))
+    }
+
     /// Starts the next process counter query early so independent hardware
     /// queries can run concurrently on the sampler thread.
     pub fn prefetch(&mut self, logical_cpus: u32) {
@@ -327,6 +367,7 @@ impl ProcessTracker {
         let mut rows = self.roster.merge(counters, self.counted, |identity| {
             let created =
                 identity_time(identity.pid, identity.sequence).unwrap_or(ProcessBirthMs::PENDING);
+            let kernel = kernel_process(identity.pid, identity.parent, &identity.name, false);
             ProcessRow {
                 pid: identity.pid,
                 ppid: identity.parent,
@@ -334,15 +375,14 @@ impl ProcessTracker {
                 create_time: created,
                 counters_pending: true,
                 sample_reused: true,
-                windows_process: kernel_process(
-                    identity.pid,
-                    identity.parent,
-                    &identity.name,
-                    false,
-                ),
+                windows_process: kernel,
+                windows_core: kernel,
                 ..Default::default()
             }
         });
+        // Keep live titles out of both row caches. Even when the process
+        // query stalls, an expired browser reading must leave the display.
+        self.attach_subprocesses(&mut rows);
         if self.extra != ExtraCounters::Off {
             let now = ticks_to_unix_ms(filetime_ticks(unsafe { GetSystemTimePreciseAsFileTime() }));
             count_lineage(&mut rows, now, unsafe { GetTickCount64() });
@@ -426,6 +466,7 @@ impl ProcessTracker {
         self.cycle_deltas.clear();
         self.kernel_shares.clear();
         self.webviews.clear();
+        let cpu_sets = super::cpu_sets::hybrid_sets();
 
         for ProcessEntry { info: p, threads } in ProcessIter::new(buf) {
             let pid = p.unique_process_id.0 as usize as u32;
@@ -486,6 +527,8 @@ impl ProcessTracker {
                         .and_then(|h| crate::package::identity(h.0))
                         .map(|identity| {
                             Box::new(Package {
+                                full_name: identity.full_name.as_ref().into(),
+                                app_id: Some(identity.aumid.as_ref().into()),
                                 identity,
                                 app: None,
                                 own_name: None,
@@ -499,6 +542,7 @@ impl ProcessTracker {
                         sequence_number.map(|sequence| format!("{pid}:seq:{sequence}").into());
                     (
                         slot.insert(Tracked {
+                            first_seen: now,
                             sequence_number,
                             instance_key,
                             seen: self.generation,
@@ -516,8 +560,15 @@ impl ProcessTracker {
                             efficiency: false,
                             io_priority: None,
                             memory_priority: None,
+                            cpu_sets: None,
                             web_view: runtime,
+                            cmd_role: None,
+                            subprocess: None,
                             package,
+                            critical: false,
+                            critical_reads: 0,
+                            core_listed: None,
+                            installed_package: None,
                         }),
                         prev,
                     )
@@ -532,6 +583,7 @@ impl ProcessTracker {
                 entry.efficiency = false;
                 entry.io_priority = None;
                 entry.memory_priority = None;
+                entry.cpu_sets = None;
                 entry.priorities_read = true;
             } else if !self.background || !entry.priorities_read {
                 entry.efficiency = entry.handle.as_ref().is_some_and(|h| efficiency_mode(h.0));
@@ -543,7 +595,37 @@ impl ProcessTracker {
                     .handle
                     .as_ref()
                     .and_then(|h| super::priority::memory_priority(h.0));
+                entry.cpu_sets = entry
+                    .handle
+                    .as_ref()
+                    .zip(cpu_sets.as_deref())
+                    .and_then(|(h, sets)| super::cpu_sets::read_cpu_sets(h.0, sets));
                 entry.priorities_read = true;
+            }
+            if !entry.critical
+                && entry.critical_reads < CRITICAL_READS
+                && let Some(handle) = &entry.handle
+            {
+                entry.critical = super::category::critical(handle.0);
+                entry.critical_reads += 1;
+            }
+            if entry.core_listed.is_none()
+                && let Some(path) = &entry.path
+            {
+                entry.core_listed = Some(super::category::listed(
+                    path,
+                    super::category::Roots::current(),
+                ));
+            }
+            if entry.installed_package.is_none()
+                && let Some(path) = &entry.path
+            {
+                entry.installed_package = Some(
+                    (entry.handle.is_none() && entry.package.is_none())
+                        .then(|| crate::package::installed_in(path))
+                        .flatten()
+                        .map(Arc::from),
+                );
             }
             if let Some(runtime) = entry.web_view.as_mut() {
                 if let Some(line) = &entry.facts.command_line {
@@ -578,6 +660,9 @@ impl ProcessTracker {
                 && let Some(app) = self.meta.app_or_request(&package.identity)
             {
                 package.own_name = app.name_for(entry.path.as_deref());
+                if app.name.is_none() {
+                    package.app_id = None;
+                }
                 package.app = Some(app);
             }
 
@@ -604,6 +689,7 @@ impl ProcessTracker {
 
             let suspended = all_suspended(threads);
             let meta = entry.meta.as_deref();
+            let kernel = kernel_process(pid, entry.parent, &entry.name, entry.path.is_some());
             let private_ws = p.working_set_private_size.max(0) as u64;
             let mut row = ProcessRow {
                 listed_by_roster: false,
@@ -635,6 +721,7 @@ impl ProcessTracker {
                 facts: entry.facts.clone(),
                 icon: meta.and_then(|m| m.icon),
                 web_view: None,
+                subprocess: None,
                 cpu,
                 cpu_time: (totals.cpu_ticks.max(0) / 10_000) as u64,
                 counters: ProcessCounters::from_snapshot(p),
@@ -668,9 +755,19 @@ impl ProcessTracker {
                 efficiency: entry.efficiency,
                 io_priority: entry.io_priority,
                 memory_priority: entry.memory_priority,
+                cpu_sets: entry.cpu_sets,
                 app_window: false,
-                windows_process: meta.is_some_and(|m| m.windows_component)
-                    || kernel_process(pid, entry.parent, &entry.name, entry.path.is_some()),
+                windows_process: meta.is_some_and(|m| m.windows_component) || kernel,
+                windows_core: kernel || entry.critical || entry.core_listed == Some(true),
+                app_id: entry.package.as_ref().and_then(|p| p.app_id.clone()),
+                package: entry
+                    .package
+                    .as_ref()
+                    .map(|p| p.full_name.clone())
+                    .or_else(|| entry.installed_package.clone().flatten()),
+                listed_app: entry.package.as_ref().is_some_and(|p| {
+                    p.own_name.is_some() && p.app.as_ref().is_some_and(|app| app.listed)
+                }),
                 extra: self
                     .extra
                     .covers(pid)
@@ -682,8 +779,20 @@ impl ProcessTracker {
         // A retained handle keeps the old instance queryable after exit and PID
         // reuse. Include its last interval before releasing the handle. Never
         // subtract sums of cumulative process counters: exits can make them fall.
+        use crate::diagnostics::memory::{self, Estimate};
+        let mut handles = 0;
+        let mut strings = 0;
+        let mut facts = Estimate::default();
         self.tracked.retain(|key, removed| {
             if removed.seen == self.generation {
+                handles += usize::from(removed.handle.is_some());
+                strings += removed.name.len() + removed.path.as_deref().map_or(0, str::len);
+                let f = &removed.facts;
+                if f.command_line.is_some() || f.architecture.is_some() || f.elevated.is_some() {
+                    facts.count += 1;
+                    facts.bytes +=
+                        size_of::<Facts>() + f.command_line.as_deref().map_or(0, str::len);
+                }
                 return true;
             }
             budget.add(
@@ -784,7 +893,111 @@ impl ProcessTracker {
         if self.last_rows.capacity() > reserve * 2 {
             self.last_rows.shrink_to(reserve);
         }
+        let mut instances = Estimate::map(&self.tracked);
+        instances.bytes += Estimate::map(&self.by_pid).bytes + strings;
+        memory::INSTANCES.publish(instances);
+        memory::HANDLE_SLOTS.publish(Estimate::new(handles, handles * size_of::<OwnedHandle>()));
+        memory::FACTS.publish(facts);
+        let mut paths = Estimate::map(&self.path_candidates);
+        paths.bytes += self
+            .path_candidates
+            .values()
+            .map(|(s, _)| s.len())
+            .sum::<usize>();
+        memory::CANDIDATES.publish(paths);
+        memory::ROWS.publish(Estimate::vector(&self.last_rows));
         rows
+    }
+
+    fn attach_subprocesses(&mut self, rows: &mut [ProcessRow]) {
+        let Some((snapshot, _)) = self.counted else {
+            return;
+        };
+        // Request the next read only after observing process instances.
+        let reading = self.work_units.sample(self.background);
+        let instance = |row: &ProcessRow| {
+            let &created = self.by_pid.get(&row.pid)?;
+            (!row.counters_pending && row.threads > 0 && created.to_birth_ms() == row.create_time)
+                .then_some((row.pid, created))
+        };
+        let mut browser_parents = std::collections::HashSet::new();
+        for row in rows.iter() {
+            let Some(key) = instance(row) else {
+                continue;
+            };
+            let Some(entry) = self.tracked.get_mut(&key) else {
+                continue;
+            };
+            if entry.cmd_role.is_none()
+                && let Some(line) = entry.facts.command_line.as_deref()
+            {
+                entry.cmd_role = Some(work_units::parse_image_role(Some(&entry.name), line));
+            }
+            if entry.cmd_role.flatten().is_some()
+                && row.ppid != 0
+                && row.ppid != row.pid
+                && let Some(&parent_created) = self.by_pid.get(&row.ppid)
+                && parent_created <= key.1
+                && let Some(parent) = self.tracked.get(&(row.ppid, parent_created))
+                && parent.session == row.session_id
+                && parent.name.eq_ignore_ascii_case(&row.name)
+            {
+                browser_parents.insert((row.ppid, parent_created));
+            }
+        }
+        for row in rows {
+            let Some(key) = instance(row) else {
+                continue;
+            };
+            let units = reading
+                .and_then(|reading| {
+                    let host = reading.by_host.get(&row.pid)?;
+                    let entry = self.tracked.get(&key)?;
+                    let held = entry.handle.is_some();
+                    if (!held && row.sample_reused)
+                        || !reading.covers(entry.first_seen, held, snapshot)
+                        || entry
+                            .sequence_number
+                            .zip(row.sequence_number)
+                            .is_some_and(|(a, b)| a != b)
+                    {
+                        return None;
+                    }
+                    if host.owner_pid != 0
+                        && host.owner_pid != row.pid
+                        && let Some(&owner_created) = self.by_pid.get(&host.owner_pid)
+                        && let Some(owner) = self.tracked.get(&(host.owner_pid, owner_created))
+                        && owner.session != entry.session
+                    {
+                        return None;
+                    }
+                    Some(host.units.as_slice())
+                })
+                .unwrap_or_default();
+            let Some(entry) = self.tracked.get_mut(&key) else {
+                continue;
+            };
+            let role = entry.cmd_role.flatten().or_else(|| {
+                browser_parents
+                    .contains(&key)
+                    .then_some(SubprocessRole::Browser)
+            });
+            if units.is_empty() && role.is_none() {
+                entry.subprocess = None;
+                continue;
+            }
+            let unchanged = entry
+                .subprocess
+                .as_deref()
+                .is_some_and(|prev| prev.role == role && prev.work_units.as_slice() == units);
+            if !unchanged {
+                entry.subprocess = Some(Arc::new(SubprocessInfo {
+                    work_units: units.to_vec(),
+                    role,
+                }));
+            }
+            row.subprocess = entry.subprocess.clone();
+        }
     }
 }
 

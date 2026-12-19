@@ -20,6 +20,9 @@ pub enum Level {
 
 /// The built-in limit a percent or a temperature is high from.
 pub const HIGH: f64 = 80.;
+/// The built-in limit of a GPU's hottest spot and of its memory, °C: both
+/// run well above the GPU's own temperature under an ordinary load.
+pub const GPU_HOT: f64 = 95.;
 /// The built-in limit of a disk that reports no warning temperature, °C.
 pub const DISK_WARNING: f64 = 70.;
 /// The built-in limit a battery on its own power is low (high) at, percent.
@@ -56,7 +59,17 @@ impl Bounds {
             critical: limit.critical,
             hold: limit.hold,
             falling: limited == Metric::Battery,
-            rate: limited == Metric::Network,
+            rate: matches!(
+                limited,
+                Metric::Network
+                    | Metric::Disk
+                    | Metric::CpuClock
+                    | Metric::CpuPower
+                    | Metric::GpuClock
+                    | Metric::GpuPower
+                    | Metric::GpuFan
+                    | Metric::BoardFan
+            ),
         })
     }
 
@@ -208,7 +221,7 @@ mod tests {
         // A rate has no built-in limit.
         let network = Bounds::of(Metric::Network, &none, None).unwrap();
         assert_eq!(network.level(1e12), Level::Normal);
-        assert!(Bounds::of(Metric::CpuClock, &none, Some(HIGH)).is_none());
+        assert!(Bounds::of(Metric::Uptime, &none, Some(HIGH)).is_none());
 
         let mut heat = Heat::default();
         let now = Instant::now();

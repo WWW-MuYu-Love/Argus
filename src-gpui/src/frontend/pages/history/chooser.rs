@@ -631,7 +631,6 @@ impl Desktop {
             .child(self.text_field(
                 &input,
                 widgets::input(&input),
-                widgets::Field::Boxed,
                 label("history.chooser.search").into(),
                 true,
                 window,
@@ -640,7 +639,7 @@ impl Desktop {
         let panel = div()
             .id("history-chooser")
             .absolute()
-            .left(left)
+            .left_at(left)
             .when(below, |d| d.top(anchor.bottom() + px(4.)))
             .when(!below, |d| {
                 d.bottom(viewport.height - anchor.top() + px(4.))

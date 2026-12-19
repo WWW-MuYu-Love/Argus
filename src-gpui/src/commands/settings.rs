@@ -1,17 +1,24 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
 
 use argus_app::commands as app_commands;
+use argus_app::preferences::Preferences;
+use argus_app::settings::transfer::{ImportedConfig, TransferError, TransferOp};
 use argus_core::rules::{ProcessRule, RuleStats};
 use argus_service::ServiceStatus;
 
 use super::{HostShellPort, ServicePrivilegeRouter};
 use crate::AppState;
+use crate::app_command::HostActionError;
 use crate::autostart;
+use crate::help::Guided;
 use crate::hotkey::HotkeyError;
 use crate::native_runtime::{Host, HostEvent};
 use crate::settings::{
-    DesktopMonitorPatch, GraphicsAdapter, HostGraphicsPort, Language, SettingsView,
-    TaskbarMonitorPatch, Theme, ThresholdsPatch, TrayIcon, TrayMenu, Unsaved, graphics_adapter_log,
+    DesktopMonitorPatch, GraphicsAdapter, HostGraphicsPort, Language, Settings, SettingsView,
+    TaskbarMonitorPatch, Theme, ThresholdsPatch, TrayPatch, Unsaved, graphics_adapter_log,
 };
 use crate::shell::hotkey::{HotkeyChange, HotkeyFinish};
 
@@ -42,14 +49,14 @@ pub fn get_settings(app: &Host) -> SettingsView {
     settings_view_with(app, true)
 }
 
-pub fn privileged_service_status() -> Result<ServiceStatus, String> {
-    argus_service::status().map_err(|issue| crate::errors::format_service_issue(&issue))
+pub fn privileged_service_status() -> Result<ServiceStatus, Guided> {
+    argus_service::status().map_err(|issue| crate::errors::service_failure(&issue))
 }
 
 pub fn manage_privileged_service(
     state: &AppState,
     action: argus_service::ManageServiceAction,
-) -> Result<ServiceStatus, String> {
+) -> Result<ServiceStatus, Guided> {
     let status = argus_service::manage(action)
         .inspect_err(|issue| {
             log::warn!(
@@ -58,7 +65,7 @@ pub fn manage_privileged_service(
                 issue.diagnostic()
             );
         })
-        .map_err(|issue| crate::errors::format_service_issue(&issue))?;
+        .map_err(|issue| crate::errors::service_failure(&issue))?;
     if matches!(
         action,
         argus_service::ManageServiceAction::Start | argus_service::ManageServiceAction::Install
@@ -68,18 +75,20 @@ pub fn manage_privileged_service(
     Ok(status)
 }
 
-/// Switches the language at once; the change is returned to save off the
-/// interface thread ([`save_change`]).
+/// Updates the catalog locale and returns the new view; save with
+/// [`save_change`]. See [`app_commands::set_language`].
 pub fn set_language(app: &Host, language: Language) -> (SettingsView, Unsaved) {
     let unsaved =
         app_commands::set_language(app.settings(), &HostShellPort(Some(app)), language, |loc| {
             crate::catalog::set_locale(loc);
         });
+    // The offered release's notes, in the new language where it has them.
+    crate::updater::language_changed(app);
     (settings_view(app), unsaved)
 }
 
-/// Switches the theme at once; the change is returned to save off the
-/// interface thread ([`save_change`]).
+/// Applies the theme and returns the new view; save with [`save_change`].
+/// See [`app_commands::set_theme`].
 pub fn set_theme(app: &Host, theme: Theme) -> (SettingsView, Unsaved) {
     let unsaved = app_commands::set_theme(app.settings(), &HostShellPort(Some(app)), theme);
     (settings_view(app), unsaved)
@@ -109,12 +118,12 @@ pub fn set_administrator_mode(
     enabled: bool,
     defer: bool,
     repair: Option<bool>,
-) -> Result<argus_service::admin::Status, String> {
+) -> Result<argus_service::admin::Status, Guided> {
     crate::admin::set_mode(app, enabled, defer, repair)
 }
 
 /// Applies a deferred administrator start change.
-pub fn apply_administrator_mode(app: &Host) -> Result<(), String> {
+pub fn apply_administrator_mode(app: &Host) -> Result<(), Guided> {
     crate::admin::apply_mode(app)
 }
 
@@ -163,7 +172,8 @@ pub fn set_close_to_tray(app: &Host, value: bool) -> Result<SettingsView, String
     Ok(settings_view(app))
 }
 
-/// Turns AI access on or off: the pipe opens or closes at once.
+/// Updates AI access and toggles the automation pipe. See
+/// [`app_commands::set_ai_access`].
 pub fn set_ai_access(app: &Host, value: bool) -> Result<SettingsView, String> {
     app_commands::set_ai_access(app.settings(), value, |on| {
         crate::automation::apply(app, on)
@@ -175,15 +185,9 @@ pub fn ai_access_status(app: &Host) -> argus_app::automation::AccessStatus {
     crate::automation::status(app)
 }
 
-/// The tray icon's look, its hover card and what a right click opens; each
-/// one given changes, and the icon follows at once.
-pub fn set_tray(
-    app: &Host,
-    icon: Option<TrayIcon>,
-    card: Option<bool>,
-    menu: Option<TrayMenu>,
-) -> Result<SettingsView, String> {
-    app_commands::set_tray(app.settings(), &HostShellPort(Some(app)), icon, card, menu)?;
+/// See [`app_commands::set_tray`].
+pub fn set_tray(app: &Host, patch: TrayPatch) -> Result<SettingsView, String> {
+    app_commands::set_tray(app.settings(), &HostShellPort(Some(app)), patch)?;
     Ok(settings_view(app))
 }
 
@@ -303,4 +307,67 @@ pub fn set_kernel_sensors(
         replace,
     )?;
     Ok(settings_view(app))
+}
+
+/// Stamps local time and exports settings and preferences. See
+/// [`app_commands::export_config`].
+pub fn export_config(
+    app: &Host,
+    path: PathBuf,
+    preferences: Preferences,
+) -> Result<(), HostActionError> {
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    app_commands::export_config(
+        app.settings(),
+        &preferences,
+        env!("CARGO_PKG_VERSION"),
+        now,
+        &path,
+    )
+    .map_err(|(op, error)| HostActionError::Transfer { op, error })
+}
+
+/// See [`app_commands::read_config_import`].
+pub fn read_config_import(path: PathBuf) -> Result<ImportedConfig, HostActionError> {
+    app_commands::read_config_import(&path)
+        .map_err(|(op, error)| HostActionError::Transfer { op, error })
+}
+
+/// Flushes pending host settings before applying imported ones. See
+/// [`app_commands::apply_imported_settings`].
+pub fn apply_imported_settings(
+    app: &Host,
+    imported: Settings,
+) -> Result<Settings, HostActionError> {
+    crate::flush_settings(app);
+    app_commands::apply_imported_settings(app.settings(), &imported)
+        .map_err(|(op, error)| HostActionError::Transfer { op, error })
+}
+
+/// Waits for queued preference replacement to reach disk (rolling back
+/// `previous_settings` if it fails), then relaunches Argus.
+pub fn finish_config_import(
+    app: &Host,
+    previous_settings: Settings,
+    prefs_write: Receiver<std::io::Result<()>>,
+) -> Result<(), HostActionError> {
+    let outcome = match prefs_write.recv_timeout(Duration::from_secs(10)) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        Err(RecvTimeoutError::Disconnected) => {
+            Err(std::io::Error::other("preference writer disconnected"))
+        }
+    };
+    argus_view_logic::prefs::flush(Duration::from_secs(2));
+    if let Err(error) = outcome {
+        app_commands::rollback_imported_settings(app.settings(), previous_settings);
+        return Err(HostActionError::Transfer {
+            op: TransferOp::ImportApply,
+            error: TransferError::from(error),
+        });
+    }
+    crate::restart::relaunch(app).map_err(|error| HostActionError::Transfer {
+        op: TransferOp::Restart,
+        error: TransferError::from(error),
+    })
 }

@@ -8,7 +8,7 @@
 //! taskbar has no room for.
 use super::*;
 use crate::frontend::monitors::MonitorPatch;
-use crate::frontend::widgets::{ButtonExt, Field};
+use crate::frontend::widgets::ButtonExt;
 use crate::settings::{MAX_TASKBAR_OFFSET, TaskbarMonitorPatch, TaskbarPlace};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -204,7 +204,6 @@ impl Desktop {
                     .text_color(p.muted)
                     .child(wording("unit")),
             ),
-            Field::Boxed,
             wording("pixels").into(),
             true,
             window,
@@ -248,7 +247,10 @@ impl Desktop {
                     .flex_wrap()
                     .items_center()
                     .gap(px(12.))
-                    .child(
+                    // The slider reads the pointer and the arrow keys left to
+                    // right (GPUI Base's layout direction stays left to right),
+                    // so it and its tick are drawn that way in any interface.
+                    .child(physical(
                         div()
                             .relative()
                             .flex_1()
@@ -261,7 +263,7 @@ impl Desktop {
                                     .accessibility_label(title.clone()),
                             )
                             .children(tick),
-                    )
+                    ))
                     .child(div().w(px(92.)).flex_none().child(field))
                     .child(reset),
             )

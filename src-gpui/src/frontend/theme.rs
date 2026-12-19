@@ -55,25 +55,25 @@ pub struct Palette {
     pub hover_strong: Hsla,
     /// Fluent roles used by controls, dialogs and notices.
     pub flyout: Hsla,
-    /// The Fluent control face (`--control`), unmixed by the component theme.
+    /// The Fluent control face (`control` token), unmixed by the component theme.
     pub face: Hsla,
     /// The raised layer over a card, opaque: what passes under it stays hidden.
     pub raised: Hsla,
-    /// Fluent controls: translucent faces
-    /// (`--control`, `--control-hover`, `--control-checked`) over whatever
-    /// is behind, a 1 px stroke, and a stronger bottom edge (`control_edge`).
+    /// Fluent control translucent faces (`control`, `control-hover`,
+    /// `control-checked` tokens) over whatever is behind, a 1 px stroke, and a
+    /// stronger bottom edge (`control_edge`).
     pub control_face: Hsla,
     pub control_hover: Hsla,
     pub control_checked: Hsla,
-    /// Laid over the 1 px stroke along a control's bottom, the two make the
-    /// interface's `--stroke-strong` bottom border (GPUI borders have one colour).
+    /// Laid over the 1 px stroke along a control's bottom so the combined
+    /// alpha matches `stroke_strong` (GPUI borders have one colour).
     pub control_edge: Hsla,
     pub press: Hsla,
     pub on_accent: Hsla,
     pub on_danger: Hsla,
     pub dark: bool,
 }
-/// `name` over a card (`--layer`) over the window, as one opaque colour.
+/// `name` over `layer` over `window-bg`, as one opaque colour.
 fn on_card(name: &str, dark: bool) -> Hsla {
     let color = token("window-bg", dark)
         .blend(token("layer", dark))
@@ -167,7 +167,7 @@ impl Palette {
             },
             layer: colors.group_box,
             chart_surface: colors.background.blend(colors.group_box),
-            // `--layer-strong`: raised marks and pills (the menus' surface is `popover`).
+            // Raised marks and pills (the menus' surface is `popover`).
             layer_strong: token("layer-strong", dark),
             stroke: colors.border,
             tip: token("tip", dark),
@@ -298,6 +298,21 @@ pub fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
     theme.radius_lg = px(8.);
     theme.tokens = theme.colors.into();
     Theme::sync_base(cx);
+    if backdrop_subpixel_text() {
+        window.set_subpixel_backdrop(Some(color("window-bg").into()));
+    }
+}
+/// Whether text on the Mica window is blended by colour channel, as on an
+/// opaque window. The backdrop is taken to have the theme's window
+/// background, the colour Mica has behind an inactive window and is tinted
+/// from behind an active one. `ARGUS_GPUI_DISABLE_MICA_CLEARTYPE` keeps the
+/// text in grayscale, to compare the two.
+fn backdrop_subpixel_text() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        crate::platform::supports_backdrop()
+            && std::env::var_os("ARGUS_GPUI_DISABLE_MICA_CLEARTYPE").is_none()
+    })
 }
 pub fn install_surface(cx: &mut App) {
     gpui_kit::base::Root::register_plugin(cx, |_, _| ProductSurface);
@@ -313,10 +328,9 @@ impl gpui_kit::base::RootPlugin for ProductSurface {
         window.set_rem_size(dimension("unit"));
     }
     fn style(&self, surface: &mut Stateful<Div>, _: &mut Window, _: &mut App) {
-        // Characters the interface family lacks (Chinese above all) take the
-        // rest of the theme's list, as the interface's CSS font stack did. Left
-        // to DirectWrite, an English system locale renders Chinese in the
-        // Japanese Yu Gothic UI.
+        // Characters the interface family lacks (Chinese above all) fall back
+        // through the theme's font list. Left to DirectWrite, an English system
+        // locale renders Chinese in the Japanese Yu Gothic UI.
         surface.text_style().font_fallbacks = Some(font_fallbacks());
         // Keep changing readings stable across pages, dialogs and notices.
         surface.text_style().font_features = Some(tabular());
@@ -497,6 +511,9 @@ fn fallbacks(kind: Kind) -> FontFallbacks {
         argus_core::i18n::Locale::JaJp => "japanese",
         argus_core::i18n::Locale::KoKr => "korean",
         argus_core::i18n::Locale::ZhTw => "traditionalChinese",
+        // Segoe UI Variable has no Hebrew; Segoe UI does.
+        argus_core::i18n::Locale::HeIl => "hebrew",
+        argus_core::i18n::Locale::ArSa => "arabic",
         _ => "fallback",
     };
     let fallbacks = FontFallbacks::from_fonts(argus_view_logic::fonts::fallbacks(
@@ -596,7 +613,7 @@ pub fn base_font_size() -> f32 {
 /// GPUI's default (about 1.618) made wrapped text,
 /// and the boxes it sizes, taller than the interface's.
 pub fn line_height() -> DefiniteLength {
-    // Read once: every table cell asks for it on every frame.
+    // Read once and share across text layouts.
     static LINE_HEIGHT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     relative(
         *LINE_HEIGHT
@@ -788,7 +805,20 @@ pub fn icon(name: &str, color: Hsla) -> Icon {
     glyph(name).text_color(color)
 }
 /// An icon in the text colour around it (`currentColor`), following hover.
+/// In a right-to-left interface a chevron points the other way: what it
+/// leads to (a submenu, a collapsed row's children, the next page) lies to
+/// its left.
 pub fn glyph(name: &str) -> Icon {
+    let name = match name {
+        "GoToIcon" | "ArrowRightIcon" if gpui_kit::gpui::is_right_to_left_interface() => {
+            "ArrowLeftIcon"
+        }
+        "PanelIcon" if gpui_kit::gpui::is_right_to_left_interface() => "NavSideIcon",
+        "PanelAutoIcon" if gpui_kit::gpui::is_right_to_left_interface() => "PanelAutoLeftIcon",
+        "ChevronRight" if gpui_kit::gpui::is_right_to_left_interface() => "ChevronLeft",
+        "ChevronLeft" if gpui_kit::gpui::is_right_to_left_interface() => "ChevronRight",
+        name => name,
+    };
     Icon::empty().path(super::assets::icon_path(name)).size_4()
 }
 pub fn label(key: &str) -> String {

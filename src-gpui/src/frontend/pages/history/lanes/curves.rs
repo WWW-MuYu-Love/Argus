@@ -3,7 +3,8 @@ use super::*;
 
 /// A lane's curve: `series` on the left axis of `axes`, shown in the window
 /// `shown` and drawn for the window from `drawn.0`, as long as `drawn.1`
-/// (none: the window shown).
+/// (none: the window shown), over the clock lines `ticks` and the gaps
+/// `hatch` drawn into its texture.
 pub(super) fn history_curve(
     id: String,
     series: Vec<charts::Series>,
@@ -11,6 +12,7 @@ pub(super) fn history_curve(
     (from, to): (f64, f64),
     drawn: (f64, Option<f64>),
     ticks: Option<(Arc<Vec<f64>>, Hsla)>,
+    hatch: Option<Arc<charts::Hatch>>,
 ) -> charts::TimePlot {
     charts::TimePlot {
         id: id.into(),
@@ -28,6 +30,7 @@ pub(super) fn history_curve(
         curve_fade: None,
         smooth: false,
         ticks,
+        hatch,
         geometry_start: drawn.0,
         measured_width: Rc::new(Cell::new(1.)),
         live_clock: None,
@@ -179,7 +182,7 @@ impl Desktop {
     /// asked for, its instances summed: points spread evenly across it.
     fn history_process_curve(&self, reading: &Reading) -> Option<Vec<(f64, Option<f64>)>> {
         let name = self.perf.history.curve.as_deref()?;
-        let key = reading.process?;
+        let key = reading.process_curve()?;
         // A fixture's one range table stands for every reading's.
         let (from, to, table) = if self.options.fixture.is_some() {
             let given = self.held.history_given.table.as_ref()?;

@@ -10,7 +10,7 @@ use super::series::{DAY, GapReason, HOUR, MINUTE, Part, Points};
 use super::state::Range;
 use super::*;
 use crate::frontend::dialogs::Modal;
-use crate::frontend::widgets::{Field, Tone};
+use crate::frontend::widgets::Tone;
 use argus_core::history::{HistoryEvent, ResourceKind};
 use gpui_kit::component::dialog::Dialog;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -920,7 +920,6 @@ impl Desktop {
                         .child(div().flex_1().min_w_0().child(this.text_field(
                             &input,
                             widgets::input(&input),
-                            Field::Boxed,
                             format_local(0).into(),
                             enabled,
                             window,
@@ -1501,7 +1500,8 @@ impl Desktop {
             let day = ((x * days as f32) as usize).min(days - 1);
             heat_hit(&derived.cells, day, y * 24.)
         };
-        div()
+        // Days run left to right in any interface, as the time axis does.
+        let map = div()
             .relative()
             .h(px(MAP_HEIGHT + MAP_FOOT))
             .child(hours)
@@ -1576,8 +1576,8 @@ impl Desktop {
                     .top_0()
                     .h(px(MAP_HEIGHT + MAP_FOOT))
                     .children(labels),
-            )
-            .into_any_element()
+            );
+        physical(map).into_any_element()
     }
 
     /// The events on the days picked, newest first, by kind.

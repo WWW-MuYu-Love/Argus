@@ -3,7 +3,7 @@
 use super::*;
 use gpui_kit::base::ElementExt;
 use gpui_kit::component::dialog::Dialog;
-use widgets::{ButtonExt, Field, Tone};
+use widgets::{ButtonExt, Tone};
 
 /// The order list beside the choices: about a third of the body, within these bounds.
 const ORDER_MIN: f32 = 220.;
@@ -42,6 +42,11 @@ fn category_icon(category: &str) -> &'static str {
 
 fn column_label(key: &str) -> String {
     label(&format!("processes.column.{key}.label"))
+}
+
+/// The scroll handle of the order list in dialog `id`.
+fn order_scroll(id: u64) -> ScrollHandle {
+    scrollbar::fresh_handle("process-column-order", id)
 }
 
 /// Where a dragged place moves once its middle passes a neighbour's: the
@@ -84,7 +89,7 @@ impl Desktop {
         let preferences = Preferences::load(&self.prefs);
         let mut items = Vec::new();
         if self.process.view == ProcessView::Tree {
-            let searching = !self.process.query.trim().is_empty();
+            let searching = self.process.searching();
             for (expand, title, glyph) in [
                 (true, "processes.tree.expandAll", "ExpandAllIcon"),
                 (false, "processes.tree.collapseAll", "CollapseAllIcon"),
@@ -107,7 +112,13 @@ impl Desktop {
             }
             items.push(MenuItem::separator());
         }
-        if let Some(column) = column.as_deref().and_then(definition) {
+        // Items for the column only while the list shows it: a column hidden
+        // meanwhile is neither sorted by nor hidden again from here.
+        if let Some(column) = column
+            .as_deref()
+            .filter(|key| self.shows_process_column(key, cx))
+            .and_then(definition)
+        {
             let key = column.key;
             // The process list sorts by every column it has.
             for (descending, text, glyph) in [
@@ -136,7 +147,7 @@ impl Desktop {
             items.push(
                 MenuItem::new(
                     tr!("processes.columns.hide", name = column_label(key)),
-                    FrontendAction::ToggleProcessColumn(key.to_owned()),
+                    FrontendAction::HideProcessColumn(key.to_owned()),
                 )
                 .icon("EyeOffIcon")
                 .disabled(key == "name"),
@@ -214,9 +225,25 @@ impl Desktop {
 
     /// Shows a hidden column or hides a shown one, at once.
     pub(in crate::frontend) fn toggle_process_column(&mut self, key: &str, cx: &mut Context<Self>) {
+        let shown = Preferences::load(&self.prefs)
+            .selected
+            .iter()
+            .any(|saved| saved == key);
+        self.show_process_column(key, !shown, cx);
+    }
+
+    /// Shows or hides a column at once; one already so stays as it is.
+    pub(in crate::frontend) fn show_process_column(
+        &mut self,
+        key: &str,
+        shown: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mut preferences = Preferences::load(&self.prefs);
-        let shown = preferences.selected.iter().any(|saved| saved == key);
-        preferences.set_selected(key, !shown);
+        if preferences.selected.iter().any(|saved| saved == key) == shown {
+            return;
+        }
+        preferences.set_selected(key, shown);
         self.set_process_columns(preferences, cx);
     }
 
@@ -378,6 +405,7 @@ impl Desktop {
             return;
         };
         drag.pointer = f32::from(event.event.position.y);
+        drag.scroll = f32::from(order_scroll(id).offset().y);
         *self.overlay.order_drag.borrow_mut() = Some(drag.clone());
         let index_of = |this: &Self| {
             let modal = this.overlay.modal.as_ref().filter(|modal| modal.id == id)?;
@@ -604,7 +632,7 @@ impl Desktop {
                         .pb(px(4.))
                         .text_size(theme::font(12.))
                         .text_color(p.muted)
-                        .child(label(&format!("processes.columns.{category}Unavailable"))),
+                        .child(label(&sources.unavailable_label(category))),
                 )
             })
             .children(
@@ -774,12 +802,15 @@ impl Desktop {
                 })
                 .on_drag(ColumnDrag, move |_, _, window, cx| {
                     let pointer = f32::from(window.mouse_position().y);
+                    let scroll = f32::from(order_scroll(id).offset().y);
                     let _ = desktop.update(cx, |this, cx| {
                         *this.overlay.order_drag.borrow_mut() = Some(flip::Drag {
                             key: key.to_owned(),
                             grab: pointer,
                             pointer,
                             start: place,
+                            scroll_start: scroll,
+                            scroll,
                         });
                         cx.notify();
                     });
@@ -815,6 +846,13 @@ impl Desktop {
         // A drag let go away from the list (no drop there) settles too.
         if !cx.has_active_drag() {
             self.settle_order_drag(&order, !cx.reduce_motion());
+        }
+        let scroll = order_scroll(id);
+        // A wheel scrolls the list under a dragged place without moving the
+        // pointer: the place keeps to the pointer. The order follows at the
+        // pointer's next move.
+        if let Some(drag) = self.overlay.order_drag.borrow_mut().as_mut() {
+            drag.scroll = f32::from(scroll.offset().y);
         }
         let drag = self.overlay.order_drag.borrow().clone();
         let columns = order
@@ -854,7 +892,6 @@ impl Desktop {
                     .children(self.order_face(column, None)),
             )
         });
-        let scroll = scrollbar::fresh_handle("process-column-order", id);
         div()
             .w(px(width))
             .h_full()
@@ -1037,7 +1074,6 @@ impl Desktop {
             self.text_field(
                 input,
                 widgets::input(input).cleanable(true),
-                Field::Boxed,
                 label("processes.columns.search").into(),
                 true,
                 window,

@@ -32,8 +32,9 @@ pub use process::{
     app_info, control_process_window, create_dump, debug_process, desktop_shell, disk_details,
     kill_process, kill_process_tree, manage_task_manager, open_native_task_manager,
     open_user_accounts, process_details, registered_debugger, restart_explorer, reveal_in_explorer,
-    run_task, set_efficiency_mode, set_interval, set_io_priority, set_memory_priority, set_paused,
-    set_priority, set_suspended, sign_out_user, task_manager_ready, task_manager_status,
+    run_task, set_cpu_sets, set_efficiency_mode, set_interval, set_io_priority,
+    set_memory_priority, set_paused, set_priority, set_suspended, sign_out_user,
+    task_manager_status,
 };
 pub use services::{
     close_connection, control_service, delete_service, delete_startup_item, find_lockers,
@@ -41,17 +42,18 @@ pub use services::{
     set_service_start_type_registry, set_startup_enabled,
 };
 pub use settings::{
-    administrator_status, ai_access_status, apply_administrator_mode, complete_onboarding,
-    finish_hotkey, get_settings, manage_privileged_service, note_version_seen,
-    privileged_service_status, resume_hotkey, rule_stats, save_change, set_administrator_mode,
-    set_ai_access, set_autostart, set_background_intervals, set_close_to_tray, set_desktop_monitor,
-    set_graphics_adapter, set_hardware_acceleration, set_hotkey, set_hotkey_enabled,
-    set_kernel_sensors, set_language, set_rules, set_taskbar_monitor, set_theme, set_thresholds,
-    set_tray, set_update_notify, set_whats_new, suspend_hotkey,
+    administrator_status, ai_access_status, apply_administrator_mode, apply_imported_settings,
+    complete_onboarding, export_config, finish_config_import, finish_hotkey, get_settings,
+    manage_privileged_service, note_version_seen, privileged_service_status, read_config_import,
+    resume_hotkey, rule_stats, save_change, set_administrator_mode, set_ai_access, set_autostart,
+    set_background_intervals, set_close_to_tray, set_desktop_monitor, set_graphics_adapter,
+    set_hardware_acceleration, set_hotkey, set_hotkey_enabled, set_kernel_sensors, set_language,
+    set_rules, set_taskbar_monitor, set_theme, set_thresholds, set_tray, set_update_notify,
+    set_whats_new, suspend_hotkey,
 };
 pub use updates::{
-    check_update, install_update, open_channel, open_community, open_download_page, open_homepage,
-    open_latest_release, open_project_page, open_release_page, open_repository,
+    check_update, install_update, open_channel, open_community, open_download_page, open_help,
+    open_homepage, open_latest_release, open_project_page, open_release_page, open_repository,
     open_sensor_driver_page, set_update_settings, update_status,
 };
 
@@ -183,6 +185,15 @@ fn to_service_operation(op: &PrivilegedOperation) -> Operation {
             create_time: *create_time,
             priority: *priority,
         },
+        PrivilegedOperation::CpuSets {
+            pid,
+            create_time,
+            sets,
+        } => Operation::CpuSets {
+            pid: *pid,
+            create_time: *create_time,
+            sets: *sets,
+        },
         PrivilegedOperation::Suspend {
             pid,
             create_time,
@@ -254,7 +265,9 @@ impl PrivilegeRouter for ServicePrivilegeRouter {
         argus_service::driver::ensure_ready(replace).map_err(|error| {
             argus_app::ports::KernelSensorError {
                 message: crate::errors::format_driver_error(&error),
+                reboot_required: matches!(error, argus_service::driver::DriverError::Reboot { .. }),
                 replaceable: error.replaceable(),
+                help: crate::errors::driver_error_help(&error).map(crate::help::Help::name),
             }
         })
     }
@@ -346,7 +359,9 @@ mod tests {
                 processes: Vec::new(),
                 sessions: Vec::new(),
                 leaks: Vec::new(),
+                windows: Vec::new(),
                 process_network: false,
+                local_network: Default::default(),
             });
         }
         let live = unwrap_series(
@@ -596,7 +611,7 @@ mod tests {
             .into_value()["liveRuns"],
             1
         );
-        assert!(other.join("program-watch.v1.bin").is_file());
+        assert!(other.join("program-watch.v2.bin").is_file());
         assert_eq!(std::fs::read_dir(&default).unwrap().count(), 1);
         let range = ask(AppCommand::HistoryRange).into_value();
         let frame = ask(AppCommand::HistoryFrame {
@@ -712,15 +727,20 @@ mod tests {
             app_commands::website_page("https://argustask.com/", Locale::ZhTw, "/download/"),
             "https://argustask.com/zh-TW/download/"
         );
+        // The website has no Hebrew pages: Hebrew opens the English ones.
+        assert_eq!(
+            app_commands::website_page("https://argustask.com", Locale::HeIl, "/download/"),
+            app_commands::website_page("https://argustask.com", Locale::EnUs, "/download/")
+        );
         // Every language the website offers has its own address.
         let pages = Locale::ALL
             .iter()
-            .filter(|locale| !matches!(locale, Locale::TrTr | Locale::PtBr))
+            .filter(|locale| !matches!(locale, Locale::PtBr | Locale::HeIl | Locale::ArSa))
             .map(|locale| {
                 app_commands::website_page("https://argustask.com", *locale, "/download/")
             })
             .collect::<std::collections::HashSet<_>>();
-        assert_eq!(pages.len(), Locale::ALL.len() - 2);
+        assert_eq!(pages.len(), Locale::ALL.len() - 3);
         assert_eq!(
             app_commands::website_page("https://argustask.com", Locale::KoKr, "/download/"),
             "https://argustask.com/ko/download/"
@@ -741,11 +761,22 @@ mod tests {
             page(Locale::ZhCn, "download").as_deref(),
             Some("https://argustask.com/download/")
         );
-        // The guide has one language: every interface opens the same page.
-        assert_eq!(page(Locale::JaJp, "guide"), page(Locale::ZhCn, "guide"));
+        // The guide is offered in Chinese and English, as `help` routes it.
         assert_eq!(
             page(Locale::ZhCn, "guide").as_deref(),
             Some("https://argustask.com/docs/guide/")
+        );
+        assert_eq!(
+            page(Locale::ZhTw, "guide").as_deref(),
+            Some("https://argustask.com/docs/guide/")
+        );
+        assert_eq!(
+            page(Locale::JaJp, "guide").as_deref(),
+            Some("https://argustask.com/en/docs/guide/")
+        );
+        assert_eq!(
+            page(Locale::EnUs, "aiAccess").as_deref(),
+            Some("https://argustask.com/en/docs/guide/settings/ai-access/")
         );
         for name in ["issues", "discussions", "releases"] {
             let address = page(Locale::DeDe, name).expect("repository page");

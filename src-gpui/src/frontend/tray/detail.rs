@@ -12,6 +12,7 @@ use super::*;
 use argus_core::monitors::Reading;
 use argus_view_logic::monitor_projection::{history_of, pair_history};
 use argus_view_logic::reading_card::{self, Device, figure_parts};
+use argus_view_logic::sensor_gap::SensorGap;
 
 /// How many applications a card lists.
 const LISTED: usize = 5;
@@ -96,6 +97,33 @@ impl PartialEq for Listed {
     }
 }
 
+/// Why the kernel sensors give the card no temperature (#448): what it
+/// says, and the card of Settings → Permissions its button opens, where
+/// the setting helps.
+#[derive(Clone, PartialEq)]
+struct SensorNote {
+    title: String,
+    body: String,
+    button: Option<(String, &'static str)>,
+    failing: bool,
+}
+
+impl SensorNote {
+    fn of(gap: SensorGap) -> Self {
+        Self {
+            title: label(gap.title()),
+            body: gap.reason(),
+            button: gap.remedy().map(|key| {
+                (
+                    label(key),
+                    crate::frontend::sensor_hint::sensor_card(Some(gap)),
+                )
+            }),
+            failing: gap.failing(),
+        }
+    }
+}
+
 /// What the card of a reading shows.
 #[derive(Clone, Default, PartialEq)]
 pub(in crate::frontend) struct Detail {
@@ -111,12 +139,18 @@ pub(in crate::frontend) struct Detail {
     second: String,
     /// Its recent values, 0–1 and oldest first: a pair's two.
     curves: Vec<Vec<f32>>,
-    /// Three more figures: their names and values.
-    stats: Vec<(String, String)>,
+    /// Three more figures: their names and values, and whether a value
+    /// says why there is none ("未开启"), shown quieter.
+    stats: Vec<(String, String, bool)>,
+    /// Why the processor's temperature is missing, under the figures.
+    sensors: Option<SensorNote>,
     rates_scope: Option<&'static str>,
     listed: Vec<Listed>,
     /// How many more processes use the device, and how much.
     rest: Option<(usize, [String; 2])>,
+    /// The applications are ranked by dedicated GPU memory (the GPU memory
+    /// reading's card), not by the engines' share.
+    by_memory: bool,
     /// Why no process tells what it takes of the device (a disk's, without
     /// the privileged service), as the processes page says it.
     unknown: Option<String>,
@@ -146,9 +180,15 @@ impl Detail {
             "device": self.device.map(Device::key),
             "figure": self.figure,
             "stats": self.stats.len(),
+            "quiet": self.stats.iter().filter(|(_, _, quiet)| *quiet).count(),
+            "sensors": self.sensors.as_ref().map(|note| json!({
+                "button": note.button.as_ref().map(|(_, card)| card),
+                "failing": note.failing,
+            })),
             "listed": self.listed.iter().map(|app| &app.name).collect::<Vec<_>>(),
             "rest": self.rest.as_ref().map(|(count, _)| count),
             "unknown": self.unknown.is_some(),
+            "byMemory": self.by_memory,
             "page": self.page,
         })
     }
@@ -169,6 +209,7 @@ impl Desktop {
             device,
             bits,
             &self.held.settings.thresholds,
+            self.missing_sensor_gap(),
         );
         let main = &summary.main;
         let (figure, unit, second) = match main.parts.as_slice() {
@@ -193,7 +234,10 @@ impl Desktop {
             (None, Some(trend)) => vec![history_of(timeline, trend, HISTORY)],
             (None, None) => Vec::new(),
         };
+        let busiest = reading_card::busiest_of(snapshot, &reading, device, LISTED);
+        let by_memory = busiest.memory;
         let write = |value: f64| match device {
+            Device::Gpu if by_memory => theme::memory(value),
             Device::Cpu | Device::Gpu => format!("{}%", theme::cpu(value)),
             Device::Memory => theme::memory(value),
             Device::Disk => theme::bytes(value, true),
@@ -209,7 +253,6 @@ impl Desktop {
                 },
             ]
         };
-        let busiest = reading_card::busiest_of(snapshot, &reading, device, LISTED);
         Some(Detail {
             reading: text.to_owned(),
             device: Some(device),
@@ -235,9 +278,11 @@ impl Desktop {
                     (
                         label(&format!("components.taskbar.detail.stat.{}", stat.name)),
                         stat.value,
+                        stat.quiet,
                     )
                 })
                 .collect(),
+            sensors: summary.sensors.map(SensorNote::of),
             rates_scope: match (device, reading.device.is_some()) {
                 (Device::Disk, true) => Some("components.taskbar.detail.allDiskRates"),
                 (Device::Network, true) => Some("components.taskbar.detail.allNetworkRates"),
@@ -261,6 +306,7 @@ impl Desktop {
                 })
                 .collect(),
             rest: busiest.rest.map(|rest| (rest.count, written(rest.figures))),
+            by_memory,
             unknown: busiest.unknown.then(|| match device {
                 Device::Network => label("components.taskbar.detail.networkUnavailable"),
                 _ => self.missing_disk_hint(false),
@@ -288,7 +334,7 @@ impl Desktop {
     }
 
     /// Asks whether to end the processes of the application `key`
-    /// (`model::application_key`), named `name`, as its row's menu on the
+    /// (`model::AppKeys`), named `name`, as its row's menu on the
     /// processes page does.
     pub(super) fn end_application(
         &mut self,
@@ -300,10 +346,9 @@ impl Desktop {
         let Some(snapshot) = self.snapshot.as_deref() else {
             return;
         };
-        let members = snapshot
-            .processes
-            .iter()
-            .filter(|p| p.pid > 0 && model::application_key(p) == key)
+        let members = model::AppKeys::of(&snapshot.processes)
+            .members(&snapshot.processes, key)
+            .filter(|p| p.pid > 0)
             .collect::<Vec<_>>();
         if members.is_empty() {
             return;
@@ -441,8 +486,13 @@ impl Flyout {
                     .font_features(theme::tabular())
                     .child(detail.second.clone()),
             );
-        let stats = detail.stats.iter().map(|(name, value)| {
-            let (number, unit) = figure_parts(value);
+        let stats = detail.stats.iter().map(|(name, value, quiet)| {
+            // Why there is no value: whole, and as quiet as a unit.
+            let (number, unit) = if *quiet {
+                (value.as_str(), "")
+            } else {
+                figure_parts(value)
+            };
             div()
                 .flex()
                 .flex_col()
@@ -466,7 +516,12 @@ impl Flyout {
                                 .min_w_0()
                                 .truncate()
                                 .text_size(theme::font(13.5))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(if *quiet {
+                                    FontWeight::NORMAL
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .when(*quiet, |d| d.text_color(p.muted))
                                 .font_features(theme::tabular())
                                 .child(number.to_owned()),
                         )
@@ -502,9 +557,18 @@ impl Flyout {
                     .grid_cols(3)
                     .gap(px(8.))
                     .children(stats),
+            )
+            .children(
+                detail
+                    .sensors
+                    .clone()
+                    .map(|note| self.sensor_note(note, p, cx)),
             );
         let pair = device.pair();
         let heads: Vec<String> = match device {
+            Device::Gpu if detail.by_memory => {
+                vec![label("components.taskbar.detail.stat.memory")]
+            }
             Device::Cpu | Device::Memory | Device::Gpu => {
                 vec![label(&format!("common.resource.{}", device.key()))]
             }
@@ -642,6 +706,69 @@ impl Flyout {
             .children(rest)
             .child(footer)
             .children(self.detail_menu(&detail, p, cx))
+    }
+
+    /// Why the card has no temperature, under its figures: a thermometer
+    /// (a warning while the sensors fail), a title over a line, and under
+    /// them the button to the setting where it helps: the card is too
+    /// narrow to keep it beside them.
+    fn sensor_note(&self, note: SensorNote, p: Palette, cx: &mut Context<Self>) -> Div {
+        let (glyph, tint) = if note.failing {
+            ("WarningIcon", p.heat)
+        } else {
+            ("ThermometerIcon", p.accent)
+        };
+        let button = note.button.map(|(name, card)| {
+            div().mt(px(6.)).flex().child(
+                self.pressable(
+                    "detail-sensors",
+                    name.clone(),
+                    Ask::Sensors(card),
+                    p.hover,
+                    cx,
+                )
+                .h(px(26.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(p.stroke)
+                .text_size(theme::font(12.5))
+                .child(name),
+            )
+        });
+        div()
+            .mt(px(10.))
+            .flex()
+            .items_start()
+            .gap(px(10.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(6.))
+            .bg(tint.opacity(0.08))
+            .border_1()
+            .border_color(tint.opacity(0.25))
+            .child(icon(glyph, tint).size(px(16.)).mt(px(1.)).flex_shrink_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(theme::font(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(note.title),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::font(12.))
+                            .text_color(p.muted)
+                            .child(note.body),
+                    )
+                    .children(button),
+            )
     }
 
     /// A button of the card's footer: an icon and a quiet label.

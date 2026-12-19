@@ -10,6 +10,7 @@ pub mod driver;
 pub mod folder;
 mod handles;
 mod holders;
+pub mod inspector;
 mod install;
 mod layout;
 mod network;
@@ -18,7 +19,9 @@ mod owner;
 mod pe_version;
 mod pipe;
 mod pipe_server;
+pub mod platform;
 mod poller;
+pub mod portable_cleanup;
 mod protocol;
 mod registration;
 mod security;
@@ -68,7 +71,7 @@ const REMOVE_ARG: &str = "--argus-service-remove";
 /// installed service in the same elevation.
 const REFRESH_ARG: &str = "--argus-service-refresh";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROTOCOL: u32 = 13;
+const PROTOCOL: u32 = 14;
 
 /// Handle service/helper modes before starting the native UI, its singleton or sampler.
 pub fn run_mode() -> Option<i32> {
@@ -85,6 +88,7 @@ pub fn run_mode() -> Option<i32> {
             }))
         }
         Some(handles::WORKER_ARG) if args.len() == 2 => Some(handles::worker(&args[1]) as i32),
+        Some(inspector::WORKER_ARG) if args.len() == 2 => Some(inspector::worker(&args[1]) as i32),
         Some(SERVICE_ARG) if args.len() == 1 => {
             argus_core::diagnostics::capture_helper_failures();
             Some(server::dispatch().map_or_else(|e| e as i32, |_| 0))
@@ -109,6 +113,7 @@ pub fn run_mode() -> Option<i32> {
             | REMOVE_ARG
             | REFRESH_ARG
             | handles::WORKER_ARG
+            | inspector::WORKER_ARG
             | driver::MANAGE_ARG
             | driver::REPLACE_ARG
             | driver::CLEANUP_ARG,

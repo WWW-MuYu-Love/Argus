@@ -20,7 +20,17 @@ pub(in crate::frontend) struct Drawn<'a> {
     pub curves: &'a [Curve],
     pub style: DeskStyle,
     pub grouping: DeskGrouping,
+    pub value_color: Option<[u8; 3]>,
     pub spots: Option<Spots>,
+}
+
+thread_local! {
+    static VALUE_COLOR: Cell<Option<[u8; 3]>> = const { Cell::new(None) };
+}
+
+fn custom_hsla([r, g, b]: [u8; 3]) -> Hsla {
+    gpui_kit::gpui::rgba((u32::from(r) << 24) | (u32::from(g) << 16) | (u32::from(b) << 8) | 0xFF)
+        .into()
 }
 
 /// Where the groups were drawn, each by its first reading's key: what the
@@ -178,10 +188,10 @@ fn value_width(text: &str, size: Face, window: &Window, cx: &App) -> f32 {
 }
 
 /// A value: figures in `color`, units smaller in `unit` (the same colour
-/// when the reading is high), on one baseline.
+/// when the reading is high), on one baseline, left to right in any interface.
 fn value(text: &str, size: Face, color: Hsla, unit: Hsla) -> Div {
     let display = size.display.then(theme::display_font);
-    div()
+    let value = div()
         .flex()
         .flex_none()
         .items_baseline()
@@ -205,7 +215,8 @@ fn value(text: &str, size: Face, color: Hsla, unit: Hsla) -> Div {
                         })
                         .child(piece)
                 }),
-        )
+        );
+    left_to_right(value).flex_none()
 }
 
 /// The colour of a value at `level`: amber when high, red when critical,
@@ -220,7 +231,7 @@ fn level_color(level: Level, p: &Palette) -> Option<Hsla> {
 
 /// A value at `level`: figures and units in its colour when it has one.
 fn leveled(text: &str, level: Level, size: Face, p: &Palette) -> Div {
-    match level_color(level, p) {
+    match level_color(level, p).or_else(|| VALUE_COLOR.get().map(custom_hsla)) {
         Some(color) => value(text, size, color, color),
         None => value(text, size, p.ink, p.muted),
     }
@@ -228,6 +239,11 @@ fn leveled(text: &str, level: Level, size: Face, p: &Palette) -> Div {
 
 /// A gauge's single value, amber when high, red when critical.
 fn reading(gauge: &Gauge, size: Face, p: &Palette) -> Div {
+    if let Some(part) = gauge.parts.first()
+        && part.quiet
+    {
+        return value(&part.text, size, p.muted, p.muted);
+    }
     let text = gauge.parts.first().map_or("", |part| part.text.as_str());
     leveled(text, gauge.level, size, p)
 }
@@ -264,8 +280,19 @@ fn name(text: impl Into<SharedString>, size: f32, p: &Palette) -> Div {
         .child(text.into())
 }
 
-/// A bar of `height` px filled to the gauge's fraction.
+/// A bar of `height` px filled to the gauge's fraction; an empty dashed
+/// slot where the value says why there is none.
 fn bar(gauge: &Gauge, height: f32, p: &Palette) -> Div {
+    if gauge.parts.first().is_some_and(|part| part.quiet) {
+        return div()
+            .flex_1()
+            .min_w(px(28.))
+            .h(px(height))
+            .rounded(px(height / 2.))
+            .border_1()
+            .border_dashed()
+            .border_color(p.stroke_strong);
+    }
     div()
         .flex_1()
         .min_w(px(28.))
@@ -367,6 +394,7 @@ pub(in crate::frontend) fn panel(
     window: &Window,
     cx: &App,
 ) -> Div {
+    VALUE_COLOR.set(shown.value_color);
     let ranges = groups(shown.gauges);
     let sized = |panel: Div| match width {
         Some(width) => panel.w(px(width)),
@@ -575,8 +603,15 @@ fn curves_group(gauges: &[Gauge], curve: Curve, grouping: DeskGrouping, p: &Pale
             .flex()
             .items_center()
             .gap(px(8.))
-            .h(theme::font(28.))
-            .child(name(first.name.clone(), 13., p).flex_1())
+            .min_h(theme::font(28.))
+            // The value leaves it little room: a long name goes on to a
+            // second line rather than being cut short.
+            .child(
+                name(first.name.clone(), 13., p)
+                    .flex_1()
+                    .whitespace_normal()
+                    .line_clamp(2),
+            )
             .child(reading(first, BIG, p)),
     };
     let text = div()
@@ -726,7 +761,13 @@ fn tile(gauges: &[Gauge], wide: bool, p: &Palette) -> Div {
                     .flex()
                     .flex_col()
                     .min_w_0()
-                    .child(name(first.name.clone(), 13., p))
+                    // Beside the ring, a name too long for its line goes on
+                    // to a second rather than being cut short.
+                    .child(
+                        name(first.name.clone(), 13., p)
+                            .whitespace_normal()
+                            .line_clamp(2),
+                    )
                     .child(
                         div()
                             .h(theme::font(26.))
@@ -834,14 +875,15 @@ pub(in crate::frontend) type Placed = Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>;
 /// in a row. It wraps between groups at `room` pixels; `extent` learns the
 /// width and height it takes, and `spots` where each group is.
 pub(in crate::frontend) fn strip(
-    gauges: &[Gauge],
+    shown: &Drawn<'_>,
     room: f32,
     extent: Rc<Cell<Option<(f32, f32)>>>,
-    spots: &Spots,
     p: &Palette,
     window: &Window,
     cx: &App,
 ) -> Div {
+    VALUE_COLOR.set(shown.value_color);
+    let gauges = shown.gauges;
     let ranges = groups(gauges);
     let placed: Placed = Rc::new(RefCell::new(vec![None; ranges.len()]));
     let line = p.stroke_strong;
@@ -903,7 +945,7 @@ pub(in crate::frontend) fn strip(
                 }
             });
             let placed = placed.clone();
-            let spots = spots.clone();
+            let spots = shown.spots.clone();
             let reading = first.reading.text();
             div()
                 .relative()
@@ -940,7 +982,9 @@ pub(in crate::frontend) fn strip(
                             if let Some(slot) = placed.borrow_mut().get_mut(index) {
                                 *slot = Some(bounds);
                             }
-                            spots.borrow_mut().push((reading, bounds));
+                            if let Some(spots) = &spots {
+                                spots.borrow_mut().push((reading, bounds));
+                            }
                         },
                         |_, _, _, _| {},
                     )

@@ -4,25 +4,29 @@
 //! settings, and the limits that colour their readings one of their own
 //! (`thresholds`); a planned one is listed with what it will be. A list of
 //! the sections on the left follows the scroll (`section_rail`).
+mod color_picker;
 mod names;
 mod offset;
 mod swap;
 mod thresholds;
 mod value_format;
 
+pub(in crate::frontend) use color_picker::HEX_INPUT_KEY;
 pub(in crate::frontend) use names::NAME_BOX;
 
 use super::section_rail::{RailEntry, RailSection, SectionCard};
 use super::*;
 use crate::frontend::monitors::{
     Kind, Monitor, PagePreviews, absent_name, arrange, arranged, device_kind, devices,
-    main_gpu_key, metric_color, metric_key, with_kinds, with_metrics,
+    main_gpu_key, metric_color, metric_key, offered, sensor_backed, with_kinds, with_metrics,
 };
 use crate::frontend::reorder::{Flow, Lift, Lifted, Unseen};
 use crate::frontend::shift;
+use crate::frontend::state::ColorTarget;
 use crate::frontend::widgets::Tone;
 use crate::settings::{
     DeskLayout, DeskStyle, MONITOR_OPACITIES, Metric, Reading, TaskbarStyle, TrayIcon, TrayMenu,
+    TrayPatch,
 };
 
 /// A component of the page: its key (`components.*` texts), its icon and
@@ -225,13 +229,18 @@ impl Desktop {
             section("thresholds", thresholds, Vec::new()),
             section("planned", planned, Vec::new()),
         ];
-        self.section_page(
+        let page = self.section_page(
             "components",
             |this| &mut this.nav.components_rail,
             sections,
             window,
             cx,
-        )
+        );
+        div()
+            .size_full()
+            .child(page)
+            .children(self.color_picker_layer(window, cx))
+            .into_any_element()
     }
 
     /// Opens the page at a section (`SECTIONS`), as the tray's and the
@@ -252,15 +261,58 @@ impl Desktop {
         cx.notify();
     }
 
-    /// The tray's look, its hover card, what a right click opens, and how
-    /// Argus stays in the tray.
+    /// Whether the tray icon shows, its look, its hover card, what a right
+    /// click opens, and how Argus stays in the tray. Hiding the icon asks
+    /// first (`hideTray`) only when nothing but starting Argus again would
+    /// open the window; while it is hidden the settings that go with it fold
+    /// away.
     fn tray_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<SectionCard> {
         let settings = &self.held.settings;
-        let (look, menu, card, close) = (
+        let (visible, look, menu, card, close) = (
+            settings.tray_visible,
             settings.tray_icon,
             settings.tray_menu,
             settings.tray_card,
             settings.close_to_tray,
+        );
+        let hidden = !visible;
+        let shown = self.toggle(
+            "trayVisible",
+            label("components.tray.show.title"),
+            visible,
+            false,
+            |this, on, window, cx| {
+                if on {
+                    this.request(
+                        crate::app_command::AppCommand::SetTray(TrayPatch {
+                            visible: Some(true),
+                            ..TrayPatch::default()
+                        }),
+                        Some(Answer::Settings),
+                        crate::app_command::RequestMeta::default(),
+                        window,
+                        cx,
+                    );
+                } else if dialogs::hide_tray::Reopen::of(&this.held.settings).only_relaunch() {
+                    this.open_dialog("hideTray", json!({}), window, cx);
+                } else {
+                    this.request(
+                        crate::app_command::AppCommand::SetTray(TrayPatch {
+                            visible: Some(false),
+                            ..TrayPatch::default()
+                        }),
+                        Some(Answer::Settings),
+                        crate::app_command::RequestMeta {
+                            tray_hidden: true,
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            },
+            window,
+            cx,
         );
         let looks = [
             ("logo", TrayIcon::Logo),
@@ -280,11 +332,10 @@ impl Desktop {
             false,
             move |this, index, window, cx| {
                 this.request(
-                    crate::app_command::AppCommand::SetTray {
+                    crate::app_command::AppCommand::SetTray(TrayPatch {
                         icon: Some(looks[index].1),
-                        card: None,
-                        menu: None,
-                    },
+                        ..TrayPatch::default()
+                    }),
                     Some(Answer::Settings),
                     crate::app_command::RequestMeta::default(),
                     window,
@@ -301,11 +352,10 @@ impl Desktop {
                     (
                         label(&format!("components.tray.menu.{name}")),
                         None,
-                        FrontendAction::Invoke(crate::app_command::UiCommand::SetTray {
-                            icon: None,
-                            card: None,
+                        FrontendAction::Invoke(crate::app_command::UiCommand::SetTray(TrayPatch {
                             menu: Some(value),
-                        }),
+                            ..TrayPatch::default()
+                        })),
                         menu == value,
                     )
                 })
@@ -316,10 +366,11 @@ impl Desktop {
             "trayCard",
             "components.tray.card.title",
             card,
-            |card| crate::app_command::AppCommand::SetTray {
-                icon: None,
-                card: Some(card),
-                menu: None,
+            |card| {
+                crate::app_command::AppCommand::SetTray(TrayPatch {
+                    card: Some(card),
+                    ..TrayPatch::default()
+                })
             },
             window,
             cx,
@@ -332,11 +383,39 @@ impl Desktop {
             window,
             cx,
         );
-        let interval = self.background_card("components", "trayInterval", "TimerIcon", "tray", cx);
+        let interval = self.background_card(
+            "components",
+            "trayInterval",
+            "TimerIcon",
+            "tray",
+            window,
+            cx,
+        );
         let icon_terms = looks
             .iter()
             .map(|(name, _)| label(&format!("components.tray.icon.{name}")));
+        let shown_title = label("components.tray.show.title");
+        let shown_desc = label("components.tray.show.desc");
+        let shown = SectionCard::new(
+            self.setting(
+                "trayVisible",
+                self.glyph(if visible { "EyeIcon" } else { "EyeOffIcon" }),
+                shown_title.clone(),
+                Some(
+                    div()
+                        .child(shown_desc.clone())
+                        .children(hidden.then(|| self.tray_hidden_note()).flatten())
+                        .into_any_element(),
+                ),
+                None,
+                vec![shown],
+            ),
+            [shown_title, shown_desc],
+        );
+        // The icon's look, its hover card and its right click fold away
+        // with it.
         vec![
+            shown,
             self.setting_text(
                 "trayIcon",
                 "TrayIcon",
@@ -344,21 +423,24 @@ impl Desktop {
                 "components.tray.icon.desc",
                 vec![icon],
             )
-            .with_terms(icon_terms),
+            .with_terms(icon_terms)
+            .folded("trayIcon", visible),
             self.setting_text(
                 "trayCard",
                 "PointerIcon",
                 "components.tray.card.title",
                 "components.tray.card.desc",
                 vec![card],
-            ),
+            )
+            .folded("trayCard", visible),
             self.setting_text(
                 "trayMenu",
                 "DashboardIcon",
                 "components.tray.menu.title",
                 "components.tray.menu.desc",
                 vec![menu],
-            ),
+            )
+            .folded("trayMenu", visible),
             self.setting_text(
                 "closeToTray",
                 "CloseIcon",
@@ -389,6 +471,19 @@ impl Desktop {
             alias: None,
             metrics: metrics.to_vec(),
         };
+        // Readings this computer does not report are left out unless chosen
+        // before, and so is a row left without any.
+        let offer = |mut row: OptionRow| {
+            row.metrics.retain(|metric| {
+                offered(snapshot, *metric, row.device.as_deref())
+                    || chosen.iter().any(|reading| {
+                        reading.metric == *metric
+                            && (reading.device == row.device
+                                || reading.device.is_some() && reading.device == row.alias)
+                    })
+            });
+            (!row.metrics.is_empty()).then_some(row)
+        };
         let Some(kind) = metrics.first().and_then(|metric| device_kind(*metric)) else {
             let detail = match group {
                 "cpu" => hardware
@@ -405,16 +500,14 @@ impl Desktop {
                 _ => String::new(),
             };
             let mut only = row(group.into(), group_title, detail, None);
-            // The battery is offered where there is one, or once chosen.
-            if group == "other"
-                && hardware.is_none_or(|h| h.batteries.is_empty())
-                && !chosen
-                    .iter()
-                    .any(|reading| reading.metric == Metric::Battery)
-            {
-                only.metrics.retain(|metric| *metric != Metric::Battery);
+            // Battery metrics are offered where there is a battery, or once chosen.
+            if group == "other" && hardware.is_none_or(|h| h.batteries.is_empty()) {
+                only.metrics.retain(|metric| {
+                    !matches!(metric, Metric::Battery | Metric::BatteryPower)
+                        || chosen.iter().any(|reading| reading.metric == *metric)
+                });
             }
-            return vec![only];
+            return offer(only).into_iter().collect();
         };
         let devices = devices(snapshot, kind);
         let mut rows = match devices.as_slice() {
@@ -493,7 +586,7 @@ impl Desktop {
                 Some(key.to_owned()),
             ));
         }
-        rows
+        rows.into_iter().filter_map(offer).collect()
     }
 
     /// `metric` of `row`: its reading, whether it is among `chosen`, and
@@ -707,12 +800,26 @@ impl Desktop {
                 .iter_mut()
                 .find(|kind| lift.list == format!("{id}/{}", kind.key))
             {
-                kind.metrics = metrics_named(&lift.order);
+                // Other devices of the kind may have readings the dragged
+                // row does not.
+                let order = with_metrics(order, &metrics_named(&lift.order));
+                if let Some(moved) = arranged(&order).into_iter().find(|of| of.key == kind.key) {
+                    *kind = moved;
+                }
             }
         }
+        // A kind this computer reports nothing of is left out.
+        let kinds = kinds
+            .into_iter()
+            .map(|kind| {
+                let rows = self.option_rows(&kind, chosen);
+                (kind, rows)
+            })
+            .filter(|(_, rows)| !rows.is_empty())
+            .collect::<Vec<_>>();
         let kind_keys = kinds
             .iter()
-            .map(|kind| kind.key.to_owned())
+            .map(|(kind, _)| kind.key.to_owned())
             .collect::<Vec<_>>();
         let desktop = cx.entity().downgrade();
         let animate = !cx.reduce_motion();
@@ -753,6 +860,7 @@ impl Desktop {
         let name_cell = |row: &OptionRow| {
             div()
                 .w(px(NAME_COLUMN))
+                .max_w_full()
                 .flex_shrink_0()
                 .min_h(px(OPTION))
                 .flex()
@@ -775,9 +883,35 @@ impl Desktop {
                     )
                 })
         };
+        // The widest option: its box, name and sensor mark, and on the
+        // taskbar the buttons a chosen one shows, as if all were chosen, so
+        // that choosing one does not move the others.
+        let least = kinds
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().flat_map(|row| row.metrics.iter().copied()))
+            .map(|metric| {
+                let name = label(&format!("components.metric.{}.option", metric_key(metric)));
+                let mark = if sensor_backed(metric) { 8. + 13. } else { 0. };
+                let buttons = match monitor {
+                    Monitor::Taskbar if metric.paired() => 8. + names::MORE + 8. + swap::SWAP,
+                    Monitor::Taskbar => 8. + names::MORE,
+                    _ => 0.,
+                };
+                f32::from(theme::text_width(&name, theme::font(13.), window, cx).ceil())
+                    + 8.
+                    + 18.
+                    + 8.
+                    + mark
+                    + buttons
+                    + 8.
+            })
+            .fold(0., f32::max);
+        // Too narrow for three whole options beside the name, the options
+        // go on under it, across the row.
         let grid = || {
             div()
-                .flex_1()
+                .flex_grow_1()
+                .flex_basis(px(least * 3. + OPTION_GAP * 2.))
                 .min_w_0()
                 .grid()
                 .grid_cols(3)
@@ -806,6 +940,16 @@ impl Desktop {
                     .into_any_element();
             }
             let name = option_name(metric);
+            // A reading that says why it has no value until the kernel
+            // sensors are on, or mended, says so where it is chosen.
+            let sensors = sensor_backed(metric)
+                && self
+                    .preview_gauges(&[Reading {
+                        metric,
+                        device: row.device.clone(),
+                    }])
+                    .first()
+                    .is_some_and(|gauge| self.needs_sensors(gauge));
             let anchor_name = format!("{id}-{}-{key}", row.id);
             // A reading the taskbar shows can be named there, and a pair of
             // rates turned the other way up.
@@ -848,7 +992,11 @@ impl Desktop {
                 .text_color(p.ink)
                 .role(Role::CheckBox)
                 .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                .accessibility_label(format!("{} {name}", row.title))
+                .accessibility_label(if sensors {
+                    format!("{} {name} {}", row.title, label("common.sensorGap.tag"))
+                } else {
+                    format!("{} {name}", row.title)
+                })
                 .when(!lifted, |option| {
                     option
                         .hover(move |style| style.bg(p.hover))
@@ -856,6 +1004,9 @@ impl Desktop {
                 })
                 .child(self.check_box(on, false))
                 .child(div().min_w_0().truncate().child(name))
+                .when(sensors, |option| {
+                    option.child(self.sensor_mark(format!("{anchor_name}-sensors").into()))
+                })
                 .children(controls)
                 .child(record(&list, &row.id, key))
                 .when(test, |option| option.child(anchor(anchor_name)))
@@ -900,8 +1051,10 @@ impl Desktop {
             };
             div()
                 .flex()
+                .flex_wrap()
                 .items_start()
-                .gap(px(12.))
+                .gap_x(px(12.))
+                .gap_y(px(OPTION_LINE_GAP))
                 .child(
                     name_cell(row)
                         .id(SharedString::from(format!("{id}-{}-name", row.id)))
@@ -925,8 +1078,10 @@ impl Desktop {
                 .children(rows.iter().map(|row| {
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_start()
-                        .gap(px(12.))
+                        .gap_x(px(12.))
+                        .gap_y(px(OPTION_LINE_GAP))
                         .child(name_cell(row))
                         .child(grid().children(row.metrics.iter().map(|metric| {
                             let (_, on, _) = self.toggled(chosen, order, row, *metric);
@@ -951,8 +1106,7 @@ impl Desktop {
         let blocks = kinds
             .iter()
             .enumerate()
-            .map(|(index, kind)| {
-                let rows = self.option_rows(kind, chosen);
+            .map(|(index, (kind, rows))| {
                 let lifted = block_lifted.is_some_and(|lift| lift.key == kind.key);
                 let group = SharedString::from(format!("{id}-block-{}", kind.key));
                 let block = div()
@@ -975,7 +1129,7 @@ impl Desktop {
                         raised = Some(
                             div()
                                 .absolute()
-                                .left(at.x)
+                                .left_at(at.x)
                                 .top(at.y)
                                 .w(lift.start.size.width)
                                 // Its content where the slot's is, inside its border.
@@ -988,12 +1142,12 @@ impl Desktop {
                                 .bg(widgets::solid(p.flyout))
                                 .cursor_grabbing()
                                 .child(grip(p.muted).left(px(-1.)).top(px(BLOCK_PAD - 1.)))
-                                .child(block_face(&rows)),
+                                .child(block_face(rows)),
                         );
                     }
                     return block
                         .bg(p.accent.opacity(0.08))
-                        .child(block_face(&rows).invisible())
+                        .child(block_face(rows).invisible())
                         .into_any_element();
                 }
                 let keys = kind_keys.clone();
@@ -1051,17 +1205,16 @@ impl Desktop {
             let lift = lift.as_ref().filter(|lift| lift.list != id)?;
             let body = reorder.bounds(id, "", "")?;
             let metric = *metrics_named(std::slice::from_ref(&lift.key)).first()?;
-            let kind = kinds.iter().find(|kind| kind.metrics.contains(&metric))?;
-            let row = self
-                .option_rows(kind, chosen)
-                .into_iter()
-                .find(|row| row.id == lift.part)?;
-            let (_, on, _) = self.toggled(chosen, order, &row, metric);
+            let (_, rows) = kinds
+                .iter()
+                .find(|(kind, _)| kind.metrics.contains(&metric))?;
+            let row = rows.iter().find(|row| row.id == lift.part)?;
+            let (_, on, _) = self.toggled(chosen, order, row, metric);
             let at = lift.origin() - body.origin;
             Some(
                 face(on, option_name(metric))
                     .absolute()
-                    .left(at.x)
+                    .left_at(at.x)
                     .top(at.y)
                     .w(lift.start.size.width)
                     .px(px(7.))
@@ -1071,10 +1224,19 @@ impl Desktop {
                     .cursor_grabbing(),
             )
         });
+        let sensors = self.chosen_sensor_bar(
+            match monitor {
+                Monitor::Taskbar => "taskbar-sensors",
+                Monitor::Desktop => "desk-sensors",
+            },
+            chosen,
+            cx,
+        );
         let body = div()
             .relative()
             .flex()
             .flex_col()
+            .children(sensors.map(|bar| div().mb(px(10.)).child(bar)))
             .child(record(id, "", ""))
             .children(blocks)
             .children(raised)
@@ -1135,6 +1297,8 @@ impl Desktop {
     fn desktop_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<SectionCard> {
         use crate::settings::DesktopMonitorPatch;
         let monitor = self.held.settings.desktop_monitor.clone();
+        // Everything after the switch folds away while the monitor is off.
+        let on = monitor.enabled;
         let command = "set_desktop_monitor";
         let mut toggle =
             |id: &str,
@@ -1230,6 +1394,38 @@ impl Desktop {
                 .collect(),
             cx,
         );
+        use crate::settings::ColorMode;
+        let desk_color = self.segments(
+            "setting-desktopColor",
+            [
+                (ColorMode::Monochrome, "default"),
+                (ColorMode::Custom, "custom"),
+            ]
+            .iter()
+            .map(|&(mode, name)| {
+                (
+                    label(&format!("components.desktop.color.{name}")),
+                    None,
+                    FrontendAction::Invoke(crate::app_command::UiCommand::SetDesktopMonitor(
+                        DesktopMonitorPatch {
+                            value_color_mode: Some(mode),
+                            ..Default::default()
+                        },
+                    )),
+                    monitor.value_color_mode == mode,
+                )
+            })
+            .collect(),
+            cx,
+        );
+        let desk_color_pick = (monitor.value_color_mode == ColorMode::Custom).then(|| {
+            self.color_swatch_button(
+                ColorTarget::DesktopValue,
+                label("components.desktop.color.pick"),
+                &monitor.value_color,
+                cx,
+            )
+        });
         let panel = monitor.layout == DeskLayout::Panel;
         let style = panel.then(|| self.desk_style_card(monitor.style, window, cx));
         // Gauges are tiles: set apart already.
@@ -1283,18 +1479,30 @@ impl Desktop {
                 &monitor.order,
                 window,
                 cx,
-            ),
+            )
+            .folded("desktopMetrics", on),
             self.setting_text(
                 "desktopLayout",
                 "PanelIcon",
                 "components.desktop.layout.title",
                 "components.desktop.layout.desc",
                 vec![layout],
-            ),
+            )
+            .folded("desktopLayout", on),
         ];
-        cards.extend(style);
-        cards.extend(grouping);
-        cards.extend([
+        cards.extend(style.map(|card| card.folded("desktopStyle", on)));
+        cards.extend(grouping.map(|card| card.folded("desktopGrouping", on)));
+        let looks = [
+            self.setting_text(
+                "desktopColor",
+                "ThemeIcon",
+                "components.desktop.color.title",
+                "components.desktop.color.desc",
+                desk_color_pick
+                    .into_iter()
+                    .chain(std::iter::once(desk_color))
+                    .collect(),
+            ),
             {
                 let title = label("components.desktop.topmost.title");
                 SectionCard::new(
@@ -1344,7 +1552,20 @@ impl Desktop {
                     [title],
                 )
             },
-        ]);
+        ];
+        let keys = [
+            "desktopColor",
+            "desktopTopmost",
+            "desktopLocked",
+            "desktopClickThrough",
+            "desktopOpacity",
+        ];
+        cards.extend(
+            looks
+                .into_iter()
+                .zip(keys)
+                .map(|(card, key)| card.folded(key, on)),
+        );
         cards
     }
 
@@ -1391,7 +1612,11 @@ impl Desktop {
                             .bg(p.layer)
                             .overflow_hidden()
                             .p(px(8.))
-                            .child(self.desk_preview(style, window, cx)),
+                            // Cut short below on purpose (`DESK_PREVIEW`).
+                            .child(crate::frontend::crop::partly_shown(
+                                self.desk_preview(style, window, cx),
+                                point(false, true),
+                            )),
                     )
                     .child(style_caption(name, on, p))
                     // Where tests take hold of it.
@@ -1470,6 +1695,8 @@ impl Desktop {
     ) -> (Vec<SectionCard>, Vec<AnyElement>) {
         use crate::settings::{TaskbarMonitorPatch, TaskbarPlace, TaskbarSize};
         let monitor = self.held.settings.taskbar_monitor.clone();
+        // Everything after the switch folds away while the monitor is off.
+        let on = monitor.enabled;
         let command = "set_taskbar_monitor";
         let enabled = self.setting_toggle(
             "taskbarMonitor",
@@ -1528,26 +1755,71 @@ impl Desktop {
                 .collect(),
             cx,
         );
-        let colored = self.segments(
-            "setting-taskbarColor",
-            [(false, "ink"), (true, "tone")]
-                .iter()
-                .map(|&(value, name)| {
-                    (
-                        label(&format!("components.taskbar.color.{name}")),
-                        None,
-                        FrontendAction::Invoke(crate::app_command::UiCommand::SetTaskbarMonitor(
-                            TaskbarMonitorPatch {
-                                colored: Some(value),
-                                ..Default::default()
-                            },
-                        )),
-                        monitor.colored == value,
-                    )
-                })
-                .collect(),
+        use crate::settings::ColorMode;
+        let label_color_mode = self.segments(
+            "setting-taskbarLabelColor",
+            [
+                (ColorMode::Monochrome, "system"),
+                (ColorMode::Colored, "device"),
+                (ColorMode::Custom, "custom"),
+            ]
+            .iter()
+            .map(|&(mode, name)| {
+                (
+                    label(&format!("components.taskbar.labelColor.{name}")),
+                    None,
+                    FrontendAction::Invoke(crate::app_command::UiCommand::SetTaskbarMonitor(
+                        TaskbarMonitorPatch {
+                            label_color_mode: Some(mode),
+                            ..Default::default()
+                        },
+                    )),
+                    monitor.label_color_mode == mode,
+                )
+            })
+            .collect(),
             cx,
         );
+        let label_color_pick = (monitor.label_color_mode == ColorMode::Custom).then(|| {
+            self.color_swatch_button(
+                ColorTarget::TaskbarLabel,
+                label("components.taskbar.labelColor.pick"),
+                &monitor.label_color,
+                cx,
+            )
+        });
+        let value_color_mode = self.segments(
+            "setting-taskbarColor",
+            [
+                (ColorMode::Monochrome, "ink"),
+                (ColorMode::Colored, "tone"),
+                (ColorMode::Custom, "custom"),
+            ]
+            .iter()
+            .map(|&(mode, name)| {
+                (
+                    label(&format!("components.taskbar.color.{name}")),
+                    None,
+                    FrontendAction::Invoke(crate::app_command::UiCommand::SetTaskbarMonitor(
+                        TaskbarMonitorPatch {
+                            value_color_mode: Some(mode),
+                            ..Default::default()
+                        },
+                    )),
+                    monitor.value_color_mode == mode,
+                )
+            })
+            .collect(),
+            cx,
+        );
+        let value_color_pick = (monitor.value_color_mode == ColorMode::Custom).then(|| {
+            self.color_swatch_button(
+                ColorTarget::TaskbarValue,
+                label("components.taskbar.color.pick"),
+                &monitor.value_color,
+                cx,
+            )
+        });
         let size = self.segments(
             "setting-taskbarSize",
             [
@@ -1570,6 +1842,27 @@ impl Desktop {
                 )
             })
             .collect(),
+            cx,
+        );
+        let weight_chosen = if monitor.font_weight >= 600 { 700 } else { 0 };
+        let font_weight = self.segments(
+            "setting-taskbarFontWeight",
+            [("standard", 0u16), ("bold", 700u16)]
+                .iter()
+                .map(|&(name, weight)| {
+                    (
+                        label(&format!("components.taskbar.fontWeight.{name}")),
+                        None,
+                        FrontendAction::Invoke(crate::app_command::UiCommand::SetTaskbarMonitor(
+                            TaskbarMonitorPatch {
+                                font_weight: Some(weight),
+                                ..Default::default()
+                            },
+                        )),
+                        weight_chosen == weight,
+                    )
+                })
+                .collect(),
             cx,
         );
         let opacity = self.select(
@@ -1630,39 +1923,70 @@ impl Desktop {
                 &monitor.order,
                 window,
                 cx,
-            ),
-            style,
+            )
+            .folded("taskbarMetrics", on),
+            style.folded("taskbarStyle", on),
         ];
         // The box asking a reading's name, over the page: it takes no room.
         let overlays: Vec<AnyElement> = self.naming_layer(window, cx).into_iter().collect();
-        // One row or two on a horizontal taskbar, and device-coloured values,
-        // belong to the labels style alone.
-        if labels {
-            cards.push(self.setting_text(
+        cards.push(
+            self.setting_text(
                 "taskbarRows",
                 "ColumnsIcon",
                 "components.taskbar.rows.title",
                 "components.taskbar.rows.desc",
                 vec![rows],
-            ));
-            cards.push(self.setting_text(
+            )
+            .folded("taskbarRows", on && labels),
+        );
+        cards.push(
+            self.setting_text(
+                "taskbarLabelColor",
+                "ThemeIcon",
+                "components.taskbar.labelColor.title",
+                "components.taskbar.labelColor.desc",
+                label_color_pick
+                    .into_iter()
+                    .chain(std::iter::once(label_color_mode))
+                    .collect(),
+            )
+            .folded("taskbarLabelColor", on),
+        );
+        cards.push(
+            self.setting_text(
                 "taskbarColor",
                 "ThemeIcon",
                 "components.taskbar.color.title",
                 "components.taskbar.color.desc",
-                vec![colored],
-            ));
-        }
-        cards.push(format);
-        cards.extend([
-            self.setting_text(
-                "taskbarSize",
-                "FontSizeIcon",
-                "components.taskbar.size.title",
-                "components.taskbar.size.desc",
-                vec![size],
+                value_color_pick
+                    .into_iter()
+                    .chain(std::iter::once(value_color_mode))
+                    .collect(),
+            )
+            .folded("taskbarColor", on),
+        );
+        cards.push(format.folded("taskbarFormat", on));
+        let size_title = label("components.taskbar.size.title");
+        let rest = [
+            SectionCard::new(
+                self.setting(
+                    "taskbarSize",
+                    self.glyph("FontSizeIcon"),
+                    size_title.clone(),
+                    None,
+                    None,
+                    vec![size],
+                ),
+                [size_title],
             ),
             self.taskbar_font_setting(cx),
+            self.setting_text(
+                "taskbarFontWeight",
+                "FontSizeIcon",
+                "components.taskbar.fontWeight.title",
+                "components.taskbar.fontWeight.desc",
+                vec![font_weight],
+            ),
             self.setting_text(
                 "taskbarOpacity",
                 "EyeIcon",
@@ -1678,7 +2002,20 @@ impl Desktop {
                 "components.taskbar.display.desc",
                 vec![display],
             ),
-        ]);
+        ];
+        let keys = [
+            "taskbarSize",
+            "taskbarFont",
+            "taskbarFontWeight",
+            "taskbarOpacity",
+            "taskbarPlace",
+            "taskbarDisplay",
+        ];
+        cards.extend(
+            rest.into_iter()
+                .zip(keys)
+                .map(|(card, key)| card.folded(key, on)),
+        );
         (cards, overlays)
     }
 

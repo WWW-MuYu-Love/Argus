@@ -4,7 +4,7 @@
 use super::super::section_rail::SectionCard;
 use super::*;
 use crate::frontend::backend::settings_edit::{UpdateChange, typed_proxy, update_settings};
-use crate::frontend::widgets::{ButtonExt, Field, Tone};
+use crate::frontend::widgets::{ButtonExt, Tone};
 use crate::settings::{UpdateChannel, UpdateRoute};
 use crate::updater::UpdatePhase;
 
@@ -91,7 +91,7 @@ impl Desktop {
             match status.state {
                 UpdatePhase::Disabled => status.error.clone().unwrap_or_default(),
                 UpdatePhase::Ready => label("settings.update.detail.ready"),
-                UpdatePhase::Available => label("settings.update.detail.portable"),
+                UpdatePhase::Available => label("updates.dialog.portable"),
                 UpdatePhase::Downloading => match total {
                     Some(total) => tr!(
                         "settings.update.detail.downloadedOf",
@@ -218,7 +218,13 @@ impl Desktop {
         let error = status
             .filter(|status| matches!(status.state, UpdatePhase::Error | UpdatePhase::Ready))
             .and_then(|status| status.error.clone())
-            .or_else(|| self.overlay.errors.get("install").cloned());
+            .or_else(|| {
+                self.overlay
+                    .errors
+                    .get("install")
+                    .map(|error| error.text.clone())
+            })
+            .map(IntoElement::into_any_element);
         cards.push(SectionCard::new(
             self.setting(
                 "update",
@@ -291,12 +297,33 @@ impl Desktop {
             window,
             cx,
         );
-        cards.push(self.setting_text(
-            "updateNotify",
-            "BellIcon",
-            "settings.update.notify.title",
-            "settings.update.notify.desc",
-            vec![notify],
+        // The notification comes from the tray icon: while it is hidden the
+        // window says it instead (`announce_update`).
+        let tray_hidden = !self.held.settings.tray_visible;
+        let notify = self.superseded("setting-updateNotify", notify, tray_hidden);
+        let notify_title = label("settings.update.notify.title");
+        let notify_desc = label("settings.update.notify.desc");
+        cards.push(SectionCard::new(
+            self.setting(
+                "updateNotify",
+                self.glyph("BellIcon"),
+                notify_title.clone(),
+                Some(
+                    div()
+                        .child(notify_desc.clone())
+                        .when(tray_hidden, |d| {
+                            d.child(self.setting_note(
+                                "InfoIcon",
+                                self.nav.palette.accent,
+                                label("settings.update.notify.trayHidden"),
+                            ))
+                        })
+                        .into_any_element(),
+                ),
+                None,
+                vec![notify],
+            ),
+            [notify_title, notify_desc],
         ));
         let view = self
             .btn(
@@ -446,7 +473,6 @@ impl Desktop {
                     .child(div().w(px(220.)).child(self.text_field(
                         &input,
                         widgets::input(&input),
-                        Field::Boxed,
                         label("settings.update.custom.label").into(),
                         true,
                         window,

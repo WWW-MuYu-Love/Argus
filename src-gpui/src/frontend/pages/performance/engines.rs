@@ -456,6 +456,15 @@ impl Desktop {
         };
         let info = &gpu.info;
         let prefix = format!("hardware.gpus.{}", device.index);
+        let page = self.hardware_page("gpuPage");
+        let head = self.perf_head(
+            format!("{} {}", label("common.resource.gpu"), device.index),
+            Some(info.name.clone()),
+            Some(self.hardware_tabs("gpuPage", page, cx)),
+        );
+        if page == DevicePage::Details {
+            return vec![head, self.gpu_details(gpu, &prefix, window, cx)];
+        }
         let engines = info.engines.clone();
         let model_name = info.name.clone();
         let choices = self.engine_choices();
@@ -497,11 +506,7 @@ impl Desktop {
             map[&model_name] = next.to_json();
             FrontendAction::Preference("gpuEngines".into(), map)
         };
-        let mut out = vec![self.perf_head(
-            format!("{} {}", label("common.resource.gpu"), device.index),
-            Some(model_name.clone()),
-            None,
-        )];
+        let mut out = vec![head];
         if engines.len() > 1 {
             // The drop-down list opens under the button, not at the pointer.
             let smart = is_smart(choice.as_ref());
@@ -741,7 +746,7 @@ impl Desktop {
                             cx,
                         )),
                 )
-                .child(
+                .child(left_to_right(
                     div()
                         .flex_none()
                         .flex()
@@ -757,7 +762,7 @@ impl Desktop {
                                 .text_color(p.muted)
                                 .child("%"),
                         ),
-                );
+                ));
             let tile = div()
                 .absolute()
                 .overflow_hidden()
@@ -999,6 +1004,7 @@ impl Desktop {
             let stat = self.stat(label(title), value, Some(unit.into()), None);
             stats.push(self.hinted(id, hint.map(label), stat));
         }
+        let budget = gpu.power.filter(|v| *v > 0. && !gpu.low_power);
         if let Some(watts) = gpu.board_power.map(f64::from) {
             stats.push(self.stat(
                 label("performance.gpu.power"),
@@ -1006,7 +1012,7 @@ impl Desktop {
                 Some("W".into()),
                 None,
             ));
-        } else if let Some(percent) = gpu.power.map(f64::from).filter(|v| *v != 0.) {
+        } else if let Some(percent) = budget {
             stats.push(self.stat(
                 label("performance.gpu.power"),
                 format!("{}", percent.round()),
@@ -1028,7 +1034,12 @@ impl Desktop {
                 ),
             ));
         }
-        if let Some(source) = gpu.power_source.map(|s| s.as_str()) {
+        let source = if gpu.board_power.is_some() {
+            gpu.power_source.map(|s| s.as_str())
+        } else {
+            budget.map(|_| "wddm")
+        };
+        if let Some(source) = source {
             rows.push((
                 label("performance.gpu.powerSource"),
                 plain(label(&format!("performance.gpu.sources.{source}"))),

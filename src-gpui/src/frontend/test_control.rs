@@ -14,6 +14,7 @@ mod probes;
 mod report;
 mod rows;
 mod shell;
+mod text_audit;
 mod view;
 impl Desktop {
     /// Routes JSON test-control preference commands onto typed `FrontendAction`
@@ -78,6 +79,7 @@ impl Desktop {
                 value.as_str().unwrap_or_default(),
             )),
             pages::performance::rail::HIDE => FrontendAction::SetDeviceHidden(value),
+            pages::performance::rail::HIDE_NAME => FrontendAction::SetDeviceNameHidden(value),
             pages::performance::rail::RESTORE => FrontendAction::RestoreDevices,
             pages::performance::rail::DISK_ORDER => FrontendAction::SetDiskOrder(
                 pages::performance::rail::DiskOrder::parse(value.as_str().unwrap_or_default()),
@@ -162,6 +164,12 @@ impl Desktop {
         if let Some(label) = control["settle"].as_str() {
             let within = control["within"].as_u64().unwrap_or(5000);
             self.settle(label.to_owned(), within, window, cx);
+            return;
+        }
+        // Also on its own line: the frame it records shows what the controls
+        // before it left.
+        if let Some(label) = control["inspectText"].as_str() {
+            self.inspect_text(label.to_owned(), window, cx);
             return;
         }
         self.control_forms(control, window, cx);

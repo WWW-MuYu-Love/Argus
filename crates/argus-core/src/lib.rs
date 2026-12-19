@@ -29,6 +29,7 @@ pub mod hardware;
 pub mod history;
 pub mod i18n;
 pub mod identity;
+pub mod inspector;
 pub mod leaks;
 pub mod meta;
 pub mod monitors;
@@ -59,6 +60,7 @@ pub mod units;
 mod util;
 pub mod watch;
 mod webview;
+pub mod work_units;
 
 #[cfg(windows)]
 pub use collector::Collector;
@@ -71,3 +73,4 @@ pub use meta::MetaStore;
 pub use process::{ExtraCounters, ProcessExtra, ProcessRow};
 pub use system::SystemStats;
 pub use webview::{WebViewInfo, WebViewRole};
+pub use work_units::{SubprocessInfo, SubprocessRole, WorkUnit};

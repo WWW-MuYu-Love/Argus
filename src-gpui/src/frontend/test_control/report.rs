@@ -188,7 +188,7 @@ impl Desktop {
                             .flatten();
                         row.members().map(|p| p.pid).chain(owner)
                     }).collect::<std::collections::BTreeSet<_>>()},
-                "processTree":{"view":self.process.view,"visibleRows":self.process.rows.len(),"visibleChildren":self.process.rows.iter().filter(|row|row.depth > 0).count(),"expandedParents":self.process.rows.iter().filter(|row|row.section.is_none() && row.expandable && row.expanded).count(),"searching":!self.process.query.trim().is_empty(),"titles":self.process.rows.iter().map(|row|row.title.as_str()).collect::<Vec<_>>(),"heldOrder":self.table_chrome.held_order,"selectedInView":self.selected_row_in_view(cx)},
+                "processTree":{"view":self.process.view,"visibleRows":self.process.rows.len(),"visibleChildren":self.process.rows.iter().filter(|row|row.depth > 0).count(),"expandedParents":self.process.rows.iter().filter(|row|row.section.is_none() && row.expandable && row.expanded).count(),"searching":self.process.searching(),"titles":self.process.rows.iter().map(|row|row.title.as_str()).collect::<Vec<_>>(),"heldOrder":self.table_chrome.held_order,"selectedInView":self.selected_row_in_view(cx)},
                 "selectedRow":self.process.rows.iter().find(|row|self.process.selected.get(&self.nav.page)==Some(&row.key)).map(|row|row.title.as_str()),
                 "animations":{"ui":!cx.reduce_motion(),"window":crate::window_motion::enabled(),"charts":format!("{:?}",self.charts.clock.borrow().mode)},
                 "cpuTemperatureHistory":{"recentSamples":temperature.len().min(60),"recentMissing":temperature.iter().rev().take(60).filter(|(_,value)|value.is_none()).count(),"last":temperature.last().and_then(|(_,value)|*value)},
@@ -234,6 +234,13 @@ impl Desktop {
                 "aboutScroll":{"max":about_max,"offset":about_offset,"canScroll":about_max > 0.5,
                     "atEnd":about_max > 0.5 && (about_offset-about_max).abs() < 0.5},
                 "settingsScrollY":f32::from(self.nav.settings_rail.scroll.max_offset().y),"settingsTop":self.nav.settings_rail.scroll.top_item(),"sections":self.section_rail_state()});
+            layout["keyboardFocus"] = json!(self.keyboard_focus_state(window, cx));
+            // The details pane's saved mode, and whether it shows now: a
+            // hidden one shows for a row whose details were asked for.
+            layout["details"] = json!({
+                "mode": self.process.details_mode.key(),
+                "shown": self.details_shown(),
+            });
             // The rows picked together with the selected one (`picks`).
             layout["pickedRows"] = json!(
                 self.picked_rows()
@@ -260,6 +267,7 @@ impl Desktop {
                 Value::Null
             };
             layout["watchAction"] = json!(self.trace.watch_action);
+            layout["inspector"] = self.inspector_test_state(cx);
             // What a copy put in place of the clipboard (`Desktop::copy_text`).
             layout["lastCopy"] = json!(
                 self.options
@@ -272,6 +280,12 @@ impl Desktop {
                     .fixture
                     .as_ref()
                     .and(self.trace.table_csv.as_ref())
+            );
+            layout["configTransfer"] = json!(
+                self.options
+                    .fixture
+                    .as_ref()
+                    .and(self.trace.config_transfer.as_ref())
             );
             layout["caption"] = json!({"keepOnTop":self.keeps_on_top(),"keepOnTopIsClient":keep_on_top_is_client,"underCaptionsDrags":under_captions_drags});
             let (level, tab_icons) = self.bar_state(window);
@@ -328,7 +342,15 @@ impl Desktop {
                         .map(|(marker, tab)| json!({
                             "markerY": f32::from(marker.center().y),
                             "tabY": f32::from(tab.center().y),
-                            "fullWidth": (viewport.right() - tab.right()).abs() * window.scale_factor() < px(1.),
+                            // Up to the pane's far edge: its left one right to left.
+                            "fullWidth": if gpui_kit::gpui::is_right_to_left_interface() {
+                                tab.left() - viewport.left()
+                            } else {
+                                viewport.right() - tab.right()
+                            }
+                            .abs()
+                                * window.scale_factor()
+                                < px(1.),
                             "top": f32::from(viewport.top()),
                             "bottom": f32::from(viewport.bottom()),
                         }))
@@ -336,6 +358,33 @@ impl Desktop {
             }
             drop(anchors);
             println!("{layout}");
+        }
+    }
+
+    /// What currently holds keyboard focus in the window (`inspectLayout.keyboardFocus`).
+    fn keyboard_focus_state(&self, window: &Window, cx: &App) -> Option<&'static str> {
+        let focused = window.focused(cx)?;
+        if focused == self.process.search.read(cx).focus_handle(cx) {
+            return Some("titleSearch");
+        }
+        for (key, name) in [
+            ("settingsSearch", "settingsSearch"),
+            ("componentsSearch", "componentsSearch"),
+            ("historySearch", "historySearch"),
+        ] {
+            if self
+                .overlay
+                .inputs
+                .get(key)
+                .is_some_and(|input| input.read(cx).focus_handle(cx) == focused)
+            {
+                return Some(name);
+            }
+        }
+        if focused == self.nav.focus {
+            Some("page")
+        } else {
+            Some("other")
         }
     }
 }

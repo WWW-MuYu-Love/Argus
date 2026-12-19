@@ -6,7 +6,7 @@ use argus_core::rules::{ProcessRule, RuleStats};
 use super::super::section_rail::SectionCard;
 use super::*;
 use crate::frontend::backend::settings_edit;
-use crate::frontend::widgets::{ButtonExt, Field, Tone};
+use crate::frontend::widgets::{ButtonExt, Tone};
 
 /// The priorities a rule can give, highest first, each with the text that
 /// names it.
@@ -34,7 +34,7 @@ impl Desktop {
         if settings_edit::rule_shown_now(&self.held.settings.rules, &name, in_flight).is_some() {
             self.overlay.errors.insert(
                 "ruleDraft".into(),
-                tr!("settings.rules.exists", name = name),
+                tr!("settings.rules.exists", name = name).into(),
             );
             cx.notify();
             return;
@@ -100,7 +100,6 @@ impl Desktop {
             .child(div().w(px(220.)).child(self.text_field(
                 &input,
                 widgets::input(&input),
-                Field::Boxed,
                 label("settings.rules.placeholder").into(),
                 true,
                 window,
@@ -118,7 +117,10 @@ impl Desktop {
                 self.glyph("BoltIcon"),
                 label("settings.rules.title"),
                 Some(label("settings.rules.desc").into_any_element()),
-                self.overlay.errors.get("ruleDraft").cloned(),
+                self.overlay
+                    .errors
+                    .get("ruleDraft")
+                    .map(|error| error.text.clone().into_any_element()),
                 vec![add],
             ),
             [
