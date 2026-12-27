@@ -398,7 +398,7 @@ struct Group<'a> {
 #[derive(Clone)]
 struct PreparedCell {
     alpha: f32,
-    quiet: bool,
+    missing: bool,
     text: SharedString,
 }
 
@@ -783,7 +783,10 @@ impl Desktop {
             .get("historySearch")
             .map(|input| argus_view_logic::search_fold::fold(input.read(cx).value().trim()))
             .unwrap_or_default();
-        let query = argus_view_logic::search_fold::Query::parse(&search);
+        let query = argus_view_logic::search_filter::StructuredQuery::parse(
+            argus_view_logic::search_filter::SearchScope::History,
+            &search,
+        );
         let searching = !query.is_empty();
         // The order survives restarts (`tableSort.history`).
         let (sort_key, descending) = {
@@ -893,7 +896,18 @@ impl Desktop {
             let mut group_index: HashMap<String, usize> = HashMap::new();
             for &process in &processes {
                 let raw_name = process.name();
-                if searching && !query.finds(raw_name) {
+                if searching
+                    && !query.matches(|clause, _| match clause {
+                        argus_view_logic::search_filter::Clause::Field {
+                            field: "name",
+                            value,
+                        }
+                        | argus_view_logic::search_filter::Clause::Text(value) => {
+                            argus_view_logic::search_fold::contains(raw_name, value)
+                        }
+                        _ => false,
+                    })
+                {
                     continue;
                 }
                 let lower = raw_name.to_lowercase();
@@ -981,9 +995,6 @@ impl Desktop {
             }
             let missing_label: SharedString = label("format.missing").into();
             let format = |column: &Column, value: Option<f64>| -> SharedString {
-                if column.key == "net" && net_missing {
-                    return missing_label.clone();
-                }
                 let Some(v) = value else {
                     return missing_label.clone();
                 };
@@ -1017,7 +1028,7 @@ impl Desktop {
             };
             let heat = |column: &Column, value: Option<f64>| -> f32 {
                 let Some(v) = value else { return 0. };
-                if column.heat.is_empty() || (column.key == "net" && net_missing) {
+                if column.heat.is_empty() {
                     return 0.;
                 }
                 let v = if column.kind == Kind::Total {
@@ -1043,10 +1054,13 @@ impl Desktop {
                 shown
                     .iter()
                     .zip(values)
-                    .map(|(column, value)| PreparedCell {
-                        alpha: if with_heat { heat(column, *value) } else { 0. },
-                        quiet: column.key == "net" && net_missing,
-                        text: format(column, *value),
+                    .map(|(column, &value)| {
+                        let value = value.filter(|_| column.key != "net" || !net_missing);
+                        PreparedCell {
+                            alpha: if with_heat { heat(column, value) } else { 0. },
+                            missing: value.is_none(),
+                            text: format(column, value),
+                        }
                     })
                     .collect()
             };
@@ -1307,7 +1321,7 @@ impl Desktop {
                             .items_center()
                             .justify_end()
                             .when(c.alpha > 0., |d| d.bg(p.heat.opacity(c.alpha)))
-                            .when(c.quiet, |d| d.text_color(p.faint))
+                            .when(c.missing, |d| d.text_color(p.faint))
                             .child(div().min_w_0().truncate().child(c.text.clone()))
                     };
                     let mut out = Vec::with_capacity(visible.len());
@@ -1351,6 +1365,7 @@ impl Desktop {
                                     })
                                     .aria_expanded(*open)
                                     .bg(tone.opacity(tables::HEADING_TINT))
+                                    .when(*open, |d| d.text_color(p.muted))
                                     .when(!searching, |d| d.cursor_pointer())
                                     .child(
                                         div()
@@ -1567,7 +1582,7 @@ impl Desktop {
                                                     div()
                                                         .flex_shrink_0()
                                                         .text_size(theme::font(11.))
-                                                        .text_color(p.faint)
+                                                        .text_color(p.muted)
                                                         .child(badge),
                                                 )
                                             })
@@ -1576,7 +1591,7 @@ impl Desktop {
                                                     div()
                                                         .flex_shrink_0()
                                                         .text_size(theme::font(11.))
-                                                        .text_color(p.faint)
+                                                        .text_color(p.muted)
                                                         .child(badge),
                                                 )
                                             })
@@ -1586,7 +1601,7 @@ impl Desktop {
                                                         .min_w_0()
                                                         .truncate()
                                                         .text_size(theme::font(11.))
-                                                        .text_color(p.faint)
+                                                        .text_color(p.muted)
                                                         .child(publisher),
                                                 )
                                             })
@@ -1607,8 +1622,12 @@ impl Desktop {
                                 out.push(
                                     line.on_click(move |event: &ClickEvent, window, cx| {
                                         let _ = click_owner.update(cx, |this, cx| {
-                                            this.perf.history.selected = Some(select_key.clone());
-                                            if event.click_count() >= 2 {
+                                            let open = event.click_count() >= 2;
+                                            let selection = &mut this.perf.history.selected;
+                                            let same = selection.as_ref() == Some(&select_key);
+                                            *selection =
+                                                (open || !same).then(|| select_key.clone());
+                                            if open {
                                                 this.history_open_group(&select_key, window, cx);
                                             }
                                             this.history_table_redraw(window, cx);
@@ -1950,16 +1969,17 @@ impl Desktop {
                 .child(
                     div()
                         .id("history-net-service")
+                        .relative()
                         .text_color(p.accent)
                         .cursor_pointer()
                         .child(label("history.unrecorded.install"))
+                        .child(layout::anchor_probe(
+                            "history-net-service",
+                            self.nav.anchors.clone(),
+                        ))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.act(
-                                FrontendAction::SettingsSection("permissions".into()),
-                                window,
-                                cx,
-                            );
-                            this.act(FrontendAction::Page(Page::Settings), window, cx);
+                            this.locate_setting("privilege", "privilegedService", window, cx);
+                            cx.notify();
                         })),
                 )
         });
@@ -1999,9 +2019,14 @@ impl Desktop {
                     .child(
                         div()
                             .id("history-open-settings")
+                            .relative()
                             .text_color(p.accent)
                             .cursor_pointer()
                             .child(link.to_owned())
+                            .child(layout::anchor_probe(
+                                "history-open-settings",
+                                self.nav.anchors.clone(),
+                            ))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.history_command(Command::Settings, window, cx)
                             })),

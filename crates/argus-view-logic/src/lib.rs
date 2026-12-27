@@ -36,11 +36,14 @@ pub mod reading_card;
 pub mod regional;
 pub mod report_text;
 pub mod rules;
+pub mod search_filter;
 pub mod search_fold;
 pub mod section_search;
 pub mod selection;
 pub mod sensor_gap;
+pub mod side_nav;
 pub mod signatures;
+pub mod status;
 pub mod taskbar_layout;
 pub mod treemap;
 pub mod type_ahead;
@@ -49,6 +52,7 @@ pub mod update_notice;
 pub mod value_format;
 pub mod views;
 pub mod visibility;
+pub mod vitals;
 
 #[cfg(test)]
 mod fuzz;

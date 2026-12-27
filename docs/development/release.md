@@ -4,7 +4,7 @@
 
 ## 持续集成
 
-以下 GitHub Actions 工作流分别负责检查、发布、代码签名验证、官网部署、评论区防护和 issue 整理。Windows 构建与测试使用 stable MSVC Rust。
+以下 GitHub Actions 工作流分别负责检查、发布、代码签名验证、官网部署、评论区防护和 issue 整理。Windows 构建与测试使用 `.rust-version` 固定的 MSVC Rust，见[升级 Rust](#升级-rust)。
 
 | 工作流 | 触发方式 | 作用 |
 | --- | --- | --- |
@@ -35,7 +35,11 @@
 
 #### 检查任务
 
-检查分在几个并行的任务里：提交信息、依赖的安全审计、文案与脚本（含 rustfmt）、Clippy（含依赖特性与许可声明）、Rust 测试。一个任务失败不影响其他任务给出结果。Rust 测试带 `--no-fail-fast` 运行，一次列出全部失败的测试程序。调用 `check.yml` 的工作流等全部任务通过后才继续。
+检查分在几个并行的任务里：提交信息、依赖的安全审计、文案与脚本（含 rustfmt）、Clippy（含依赖特性与许可声明）、Rust 测试。一个任务失败不影响其他任务给出结果。
+
+拉取请求只改动文档、官网或 issue 表单时，跳过 Clippy 与 Rust 测试两个任务，其余任务照常运行。范围由 `scripts/ci-scope.mjs` 按改动的文件判断，规则见 `scripts/lib/ci-scope.mjs`。更新日志会嵌入程序，`docs/guide/troubleshooting.md` 及其英文版由 Rust 测试读取，改动它们时不跳过。nightly、发布与手动运行始终执行全部任务。
+
+Rust 测试带 `--no-fail-fast` 运行，一次列出全部失败的测试程序。调用 `check.yml` 的工作流等全部任务通过后才继续。
 
 首次贡献者的拉取请求须由维护者在 Actions 页面批准（Approve and run）后才运行检查。未经批准就合并或关闭的拉取请求，其检查显示为失败，但没有任何任务和日志，显示的时长只是等待批准的时间。需要检查结果时，应在合并前批准运行。
 
@@ -64,7 +68,7 @@ nightly 的任务如下：
 | 检查 | `windows-latest`、`ubuntu-latest` | 调用 `check.yml`，与拉取请求的检查相同，提交信息的检查除外 |
 | 安全审计 | `ubuntu-latest` | `main` 没有变化时单独运行 `pnpm audit` 与 `cargo audit` |
 | 外部链接 | `ubuntu-latest` | 每晚用 lychee 检查文档中的外部网址，配置见 `lychee.toml` |
-| [issue 整理](#issue-triage) | `ubuntu-latest` | 每晚处理超时提醒与关闭、旧项锁定，每周一更新维护周报 |
+| [issue 整理](#issue-triage) | `ubuntu-latest` | 每晚处理超时提醒与关闭、旧项锁定，每周一发表维护周报 |
 | 打包 | `windows-latest`、`windows-11-arm` | 调用 `package.yml` 构建两种架构的未签名安装包与免安装程序，并做安装冒烟 |
 | [升级](#升级) | `windows-latest` | 用 `scripts/upgrade-smoke.mjs` 检查从最新的正式版覆盖安装 |
 | [特权服务与任务管理器替换](#特权服务与任务管理器替换) | `windows-latest`、`windows-2022` | 用 `scripts/privileged-smoke.mjs` 检查特权服务与任务管理器替换 |
@@ -140,8 +144,8 @@ node scripts/live-tests.mjs [组名…]   # --list 列出各组
 
 - 核对标签、版本号、`changelog/zh-CN.md`、其他语言已译完的条目与更新公钥，并确认标签在 `main` 上。
 - 运行 `check.yml` 的检查。
-- 调用 `signing.yml`，在 x64 与 ARM64 原生运行器上构建并完成 [Windows 代码签名](signing.md)，核对安装后的各个副本。
-- 在新的运行器上复验安装包与免安装程序的 Authenticode 签名，再为安装包生成应用内更新签名，核对签名与版本号。配置了[后量子公钥](#后量子签名)时，同时生成并校验 ML-DSA 签名。
+- 同时调用 `signing.yml`，在 x64 与 ARM64 原生运行器上构建并完成 [Windows 代码签名](signing.md)，核对安装后的各个副本。
+- 检查与代码签名都完成后，在新的运行器上复验安装包与免安装程序的 Authenticode 签名，再为安装包生成应用内更新签名，核对签名与版本号。配置了[后量子公钥](#后量子签名)时，同时生成并校验 ML-DSA 签名。
 - 在各架构的原生系统上静默安装，核对卸载项，以及安装文件、运行副本与免安装下载的更新类型，再静默卸载。
 - 为更新对话框显示的更新内容签名并校验。
 - 生成双架构的更新清单。
@@ -171,7 +175,7 @@ node scripts/live-tests.mjs [组名…]   # --list 列出各组
 - **状态与检查标签**：自动流转 `needs-triage`、`needs-info`、`waiting-for-author`、`confirmed`/`planned` 与关闭结论标签。非草稿 PR 改动界面、文案或官网且未附截图/豁免说明时加 `needs-screenshot`，新增文件与其他打开 PR 重叠时留言提示。
 - **硬件适配**：带 `hardware-support` 标签的新 issue 按特征码（如 `amd-smu:004C0007`，取自标题或表单的“特征码”一栏）查找同一硬件的 issue 并留言给出链接，不自动关闭。等待数据的 issue 用 `confirmed` 与 `help wanted`，不用 `needs-info`，以免超时关闭。
 - **维护者斜杠指令**：评论中支持 `/dup <号>`、`/info [logs|steps|diag|shot|perfmon|report]`、`/scope`、`/wontfix`、`/confirm`、`/plan`，成功加 `+1` 反应，失败加 `confused`。
-- **每晚巡检与周报**：对超期无回复项提醒并关闭（30 天内有活动自动重开），90 天无活动的已关闭项按 `resolved` 锁定，每周一在讨论区 **General** 更新维护周报。GitHub 拒绝更新已有的周报时，运行给出警告而不失败，当晚的其他整理不受影响。
+- **每晚巡检与周报**：对超期无回复项提醒并关闭（30 天内有活动自动重开），90 天无活动的已关闭项按 `resolved` 锁定，每周一在讨论区 **General** 的维护周报讨论中发表一条新评论。讨论不存在时新建，当天已经发表过时不再重复。
 
 本地演练或回填可加 `--dry-run`（需 `GH_TOKEN`）：
 
@@ -202,6 +206,22 @@ node scripts/issue-ai.mjs backtest --repo Ray-lea/Argus --sample dup:3,other:2 -
 - 编译成功后，工作流把 `CACHE_ON_FAILURE` 设为 `true`，之后的检查失败时仍保存缓存。编译本身失败时不保存：同一个键的缓存不会被覆盖，不完整的内容会一直留到依赖变化。
 - 发布与签名的任务不使用缓存，发布的程序总从头编译。
 - pnpm 不使用缓存，直接安装更快。
+
+### 升级 Rust
+
+所有工作流安装 [`.rust-version`](../../.rust-version) 中的版本，新版 Rust 发布不会改变检查结果与发布的程序。Rust 约每六周发布一个版本，按以下步骤升级：
+
+1. 升级本机的工具链；配置了构建机时，一并更新：
+
+   ```powershell
+   rustup update stable-x86_64-pc-windows-msvc
+   node scripts/remote.mjs setup rust
+   ```
+
+2. 把 `.rust-version` 改为 `rustc --version` 显示的版本。
+3. 运行 `pnpm check`，处理新版 Clippy 报告的问题。
+
+编译器版本是缓存键的一部分，升级后各任务的第一次运行从头编译依赖。最低支持的版本由 `Cargo.toml` 的 `rust-version` 声明，代码用到新版才有的功能时才提高。
 
 ## 提交信息
 
@@ -308,9 +328,9 @@ pnpm commitlint --message "feat(ui): 新功能"  # 检查一条信息
 
 ### 测试构建的版本
 
-提交上没有 `v<版本号>` 标签的构建，在版本号后附加 SemVer 构建元数据：提交数与提交的短哈希，例如 `0.3.4+583.g4c638d7`。带构建元数据的版本号显示在**关于**页、状态栏、**设置 → 更新**和诊断日志中，也写入 EXE 的文件属性（数字文件版本的第四段为提交数）。逻辑在 `build-support/build-version.rs`。
+提交没有 `v<版本号>` 标签时，构建会在版本号后附加由提交数和短哈希组成的 SemVer 构建元数据，例如 `0.9.2+2265.g48271ea`。完整版本号显示在**关于**页、状态栏、**设置 → 更新**和诊断日志中，也写入 EXE 的文件属性（数字文件版本的第四段为提交数）。逻辑在 `build-support/build-version.rs`。
 
-构建元数据不参与版本比较，测试构建仍按 `0.3.4` 处理：
+构建元数据不参与版本比较，示例中的测试构建仍按 `0.9.2` 处理：
 
 - 更新检查、特权服务的版本核对和首次启动显示的更新内容不受影响。
 - 安装程序的卸载项使用发布版本号。
@@ -318,7 +338,7 @@ pnpm commitlint --message "feat(ui): 新功能"  # 检查一条信息
 
 **设置**、状态栏提示和**关于**页按实际构建显示开发版、测试版或稳定版；更新通道独立决定后续检查的版本来源。安装程序界面、文件属性和安装包文件名保留完整的构建标识。
 
-采用 `0.3.4+583.g4c638d7` 的写法，可保持与 `0.3.4` 相同的版本优先级；`0.3.4-583` 属于预发布版本，优先级低于 `0.3.4`。
+`0.9.2+2265.g48271ea` 与 `0.9.2` 的版本优先级相同。`0.9.2-2265` 属于预发布版本，优先级低于 `0.9.2`。
 
 发布工作流把 `ARGUS_BUILD_METADATA` 置空后构建，并在静默安装后核对 EXE 的版本。本地构建也可用这个变量指定元数据，置空则不附加。
 
@@ -446,7 +466,7 @@ git push --atomic origin main vX.Y.Z
 
 ### 发布工作流中的检查
 
-推送标签后，`release.yml` 先运行 `check.yml`。它包含 `start.bat check` 的各个步骤、CI 独有的检查项（见 [check](#check)）及英文 Windows / 管理员环境，因此发布前不在本地运行 `start.bat check`，也不另在 CI 上检查 `main`。检查失败时，修复后覆盖标签重新发布，见[发布工作流失败时](#发布工作流失败时)。
+推送标签后，`release.yml` 核对标签，再同时运行 `check.yml` 与代码签名。两者都通过后，才生成更新签名并发布，因此检查失败的版本可能已有签名的程序，但只保存在该次运行的制品中，不会发布。`check.yml` 包含 `start.bat check` 的各个步骤、CI 独有的检查项（见 [check](#check)）及英文 Windows / 管理员环境，因此发布前不在本地运行 `start.bat check`，也不另在 CI 上检查 `main`。检查失败时，修复后覆盖标签重新发布，见[发布工作流失败时](#发布工作流失败时)。
 
 发布提交只改版本号和 `changelog/` 下的更新日志，后者在推送前由 `node scripts/release.mjs verify` 在本地核对。
 
@@ -529,7 +549,7 @@ GitHub Release 包含以下文件：
 | `Argus_<版本>_x64.exe`、`Argus_<版本>_arm64.exe` | x64 与 ARM64 的免安装版主程序，即对应架构的 `argus.exe` |
 | `SHA256SUMS.txt` | 上述安装程序、免安装版与下面各语言更新内容文件的 SHA-256，可用 `sha256sum -c SHA256SUMS.txt` 校验 |
 | `release-notes.<语言>.json` | 各语言签名的更新内容，0.9.0 及之后的应用按界面语言下载其一，见[更新内容的签名](#更新内容的签名) |
-| `latest.json`、`beta.json` | 应用内更新的双架构清单（含 `windows-x86_64` 与 `windows-aarch64`），附带更新内容，供 0.8.0 及之前的应用读取；只在稳定版上，见[更新通道](#更新通道) |
+| `latest.json`、`beta.json` | 稳定版上的 `windows-x86_64` 与 `windows-aarch64` 清单，含更新内容，供 0.8.0 读取及新版回退使用，见[更新通道](#更新通道) |
 | `latest-v2.json`、`beta-v2.json` | 0.9.0 及之后的应用读取的清单，不附更新内容，只列出各语言的更新内容文件；只在稳定版上 |
 
 带预发布后缀的版本标记为 Pre-release。
@@ -575,7 +595,7 @@ GitHub Release 包含以下文件：
 
 | 文件 | 读者 | 内容 |
 | --- | --- | --- |
-| `release-notes.json` | 0.8.0 及之前的应用，经 `latest.json`、`beta.json` 的 `argus` | 简体中文条目，附繁体中文、英文的完整译文与其他语言的全文或概要；不超过 512 KiB |
+| `release-notes.json` | 0.8.0 应用通过 `latest.json`、`beta.json` 的 `argus` 读取 | 简体中文条目，附繁体中文、英文的完整译文与其他语言的全文或概要，最多 512 KiB |
 | `release-notes.<语言>.json` | 0.9.0 及之后的应用，按界面语言下载 | 一种语言的完整条目，最多 15 个版本；不超过 4 MiB |
 
 #### 各语言的文件与回退
@@ -651,7 +671,7 @@ ML-DSA 的实现 `ml-dsa` 尚未经过审计，固定在确切的版本号上。
 
 `--split <清单>` 另给出 `latest-v2.json`，新构建同样核对它及其列出的每个 `release-notes.<语言>.json`。
 
-随后，脚本读取已发布的 `latest.json` 与 `beta.json`，下载这些版本的免安装 EXE，用它们做同样的检查；0.9.0 及之后的版本（含其预发布版本）还核对 `latest-v2.json`。0.7.0 及之前的版本没有这条命令，只校验 Minisign 签名，脚本跳过它们，不下载也不运行。任一检查不通过时，工作流不发布 Release。
+随后，脚本读取已发布的 `latest.json` 与 `beta.json`。任一通道指向 0.8.0 之前的版本时，脚本在下载前报错，避免启动缺少验收命令的程序。脚本下载受支持版本的免安装 EXE，执行相同的检查。0.9.0 及之后的版本（含其预发布版本）还核对 `latest-v2.json`。任一检查失败都会中止发布。
 
 `SHA256SUMS.txt` 与 EXE 来自同一个 Release，能替换 EXE 的人也能替换它。因此运行已发布的 EXE 之前，脚本还要求以下各项全部成立，否则该版本记为失败，不运行它：
 
@@ -690,9 +710,9 @@ node scripts/publish-beta.mjs manifest-v2.json beta-v2.json
 
 清单由 `node scripts/release.mjs manifest` 生成，包含 `version`、`pub_date` 与按目标平台列出的 `platforms`（安装包地址与签名）。
 
-`argus.releaseNotes` 与 `argus.signature` 是签名的更新内容原文及其签名，见[更新内容的签名](#更新内容的签名)。0.8.0 及之前的更新对话框只读这两项。`-v2` 清单（`manifest --split-notes <目录>`）没有 `argus`，改有 `notes`：按优先顺序列出发布了 `release-notes.<语言>.json` 的语言标签。
+0.8.0 的更新对话框从 `argus.releaseNotes` 和 `argus.signature` 读取更新内容原文及其签名，见[更新内容的签名](#更新内容的签名)。`-v2` 清单（`manifest --split-notes <目录>`）用 `notes` 取代 `argus`，按优先顺序列出发布了 `release-notes.<语言>.json` 的语言标签。
 
-`resources/app.json` 列有后量子公钥时，`platforms` 的每一项与 `argus` 另有 `pqSignature`，即对应文件的 ML-DSA 签名，见[后量子签名](#后量子签名)。旧版客户端忽略这个字段；这个字段不是字符串时，客户端按缺少后量子签名处理，不影响同一项的其他内容。
+`resources/app.json` 列有后量子公钥时，`platforms` 的每一项与 `argus` 另有 `pqSignature`，即对应文件的 ML-DSA 签名，见[后量子签名](#后量子签名)。这个字段的值为非字符串时，客户端按缺少后量子签名处理，保留同一项的其他内容。
 
 ## 发布后发现严重问题时
 
