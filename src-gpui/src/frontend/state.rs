@@ -66,6 +66,7 @@ pub(in crate::frontend) struct ProcessPageState {
     /// Folded user groups of the process list (`collapsedUsers`).
     pub user_folds: HashSet<String>,
     pub rows: Arc<Vec<Row>>,
+    pub app_counts: model::AppCounts,
     pub rows_epoch: u64,
     /// The latest sample arrived while the main process table was hidden.
     pub rows_deferred: bool,
@@ -247,6 +248,7 @@ pub(in crate::frontend) struct TableChromeState {
     pub filters: HashMap<&'static str, String>,
     pub pointer_in_table: bool,
     pub held_order: bool,
+    pub startup_order: tables::StartupOrder,
     /// The row to bring into view, how, and whether by gliding there, once
     /// the table shows the selection (`Desktop::bring_into_view`).
     pub reveal: Option<(String, ScrollStrategy, bool)>,
@@ -380,7 +382,9 @@ pub(in crate::frontend) struct OverlayModalState {
     pub file_picker: super::file_picker::Slot,
     /// Memory dumps being written, keyed by process instance (`pid:createTime`).
     pub dumps: HashMap<String, u64>,
-    /// File-lock searches started.
+    /// User requests are stable across automatic rescans of the same paths.
+    pub lock_query: u64,
+    /// Every file-lock scan, including the automatic ones.
     pub lock_searches: u64,
     pub inspector_generation: u64,
     pub inspector_table: Option<
@@ -388,12 +392,10 @@ pub(in crate::frontend) struct OverlayModalState {
     >,
     /// Error messages surfaced on settings cards and inline controls.
     pub errors: HashMap<String, CardError>,
-    /// Whether the active Explorer restart was triggered from file-lock detection.
-    pub explorer_locker: bool,
+    /// File-lock query that requested the active Explorer restart, if any.
+    pub explorer_locker: Option<u64>,
     /// Pending "restarting Explorer" toast ID while the operation runs.
     pub explorer_toast: Option<u64>,
-    /// Process display name for an in-flight file-locker kill confirmation.
-    pub locker_end_name: Option<String>,
     /// User display name for an in-flight sign-out operation.
     pub sign_out_name: Option<String>,
     /// Whether the hotkey action in flight is disabling the global shortcut.

@@ -151,18 +151,20 @@ pub enum TrayMetric {
     Gpu,
     GpuMemory,
     DiskActive,
+    Npu,
     #[default]
     #[serde(other)]
     Cpu,
 }
 
 impl TrayMetric {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Cpu,
         Self::Memory,
         Self::Gpu,
         Self::GpuMemory,
         Self::DiskActive,
+        Self::Npu,
     ];
 
     /// Shares the corresponding monitor's label and thresholds.
@@ -171,6 +173,7 @@ impl TrayMetric {
             Self::Cpu => Metric::Cpu,
             Self::Memory => Metric::Memory,
             Self::Gpu => Metric::Gpu,
+            Self::Npu => Metric::Npu,
             Self::GpuMemory => Metric::GpuMemory,
             Self::DiskActive => Metric::DiskActive,
         }
@@ -241,16 +244,40 @@ pub enum UpdateChannel {
     Beta,
 }
 
-/// How update requests reach GitHub.
+/// Which release sources the updater may contact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UpdateRoute {
-    /// GitHub first, then the proxies.
+    /// Prefer recent first-party successes, then fall back to proxies.
     #[default]
     Auto,
     Direct,
+    /// Only the Argus mirror, including manifests and release notes.
+    Official,
     /// Only the chosen proxy.
     Proxy,
+}
+
+impl UpdateRoute {
+    pub fn uses_proxy(self) -> bool {
+        matches!(self, Self::Auto | Self::Proxy)
+    }
+}
+
+#[test]
+fn update_route_persists_the_mirror_and_keeps_existing_choices() {
+    for (name, route) in [
+        ("auto", UpdateRoute::Auto),
+        ("direct", UpdateRoute::Direct),
+        ("proxy", UpdateRoute::Proxy),
+        ("official", UpdateRoute::Official),
+    ] {
+        let parsed: Settings =
+            serde_json::from_value(serde_json::json!({"updateRoute":name})).unwrap();
+        assert_eq!(parsed.update_route, route);
+        assert_eq!(serde_json::to_value(route).unwrap(), name);
+    }
+    assert_eq!(UpdateRoute::default(), UpdateRoute::Auto);
 }
 
 /// Groups of settings in it (the monitors, what history records) are saved
@@ -441,6 +468,7 @@ struct RecordPatch {
     disks: Option<bool>,
     nics: Option<bool>,
     gpus: Option<bool>,
+    npus: Option<bool>,
     battery_detail: Option<bool>,
     process_disk: Option<bool>,
     process_network: Option<bool>,
@@ -484,6 +512,9 @@ impl HistoryOptionsPatch {
             }
             if let Some(on) = p.gpus {
                 s.history_record.gpus = on;
+            }
+            if let Some(on) = p.npus {
+                s.history_record.npus = on;
             }
             if let Some(on) = p.battery_detail {
                 s.history_record.battery_detail = on;
