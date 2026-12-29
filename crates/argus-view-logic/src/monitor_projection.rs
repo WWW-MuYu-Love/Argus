@@ -1852,7 +1852,8 @@ pub fn taskbar_groups(gauges: &[Gauge], timeline: Option<&model::Timeline>) -> V
 /// `groups`, as `taskbar_groups` makes them of `gauges`, under the
 /// readings' own names (`TaskbarMonitor::names`): a single value's name
 /// stands for its device's and its parameter's wherever it shows, a pair's
-/// goes before each rate's mark.
+/// goes before each rate's mark. An empty one leaves a value alone, or a
+/// rate with its mark.
 pub fn with_names(
     mut groups: Vec<TaskbarGroup>,
     gauges: &[Gauge],
@@ -2003,7 +2004,8 @@ pub fn groups(gauges: &[Gauge]) -> Vec<Range<usize>> {
 
 /// `text` as runs of figures and of units, the spaces between them left
 /// out: "3.94 GHz" is "3.94" and "GHz"; a space between digits (a
-/// thousands separator) and one inside a unit ("% TDP") stay.
+/// thousands separator) and one inside a unit ("% TDP") stay, as does the
+/// full stop of a shortened word ("Выкл.").
 pub fn pieces(text: &str) -> Vec<(String, bool)> {
     let chars = text.chars().collect::<Vec<_>>();
     let mut pieces: Vec<(String, bool)> = Vec::new();
@@ -2024,8 +2026,13 @@ pub fn pieces(text: &str) -> Vec<(String, bool)> {
             }
             continue;
         }
-        let unit =
-            !(c.is_ascii_digit() || matches!(c, '.' | ',' | ':' | '+' | '-' | '−' | '–' | '—'));
+        let word_stop = c == '.'
+            && !digit(chars.get(index + 1))
+            && index
+                .checked_sub(1)
+                .is_some_and(|i| chars[i].is_alphabetic());
+        let unit = word_stop
+            || !(c.is_ascii_digit() || matches!(c, '.' | ',' | ':' | '+' | '-' | '−' | '–' | '—'));
         match pieces.last_mut() {
             Some((piece, kind)) if *kind == unit => piece.push(c),
             _ => pieces.push((c.to_string(), unit)),
@@ -2805,6 +2812,14 @@ mod tests {
         assert_eq!(cells(3), [(text("memory.short").as_str(), "")]);
         // The reading keeps its run: still one device with the CPU's.
         assert_eq!(groups[0].cells[0].run, groups[1].cells[0].run);
+        // An empty name hides the usual one, in every place; a pair keeps
+        // its marks.
+        let names = ["cpu", "cpuTemperature", "network"].map(|key| (key.to_owned(), String::new()));
+        let groups = with_names(taskbar_groups(&shown, None), &shown, &names.into());
+        let tags = crate::taskbar_layout::label_tags(&groups, 2);
+        assert_eq!(tags[..2], [Some(String::new()), Some(String::new())]);
+        let marks = groups[2].cells.iter().map(|cell| cell.label.as_str());
+        assert_eq!(marks.collect::<Vec<_>>(), ["↓", "↑"]);
     }
 
     #[test]
@@ -2813,7 +2828,7 @@ mod tests {
         // On two rows the GPU's power opens a column of its own (issue #553).
         let shown = gauges(
             Some(&snap),
-            &plain(&[Metric::Memory, Metric::Gpu, Metric::GpuPower]),
+            &plain(&[Metric::Gpu, Metric::GpuTemperature, Metric::GpuPower]),
             false,
         );
         let text = |key: &str| argus_core::i18n::text(&format!("components.metric.{key}"));
@@ -3596,5 +3611,11 @@ mod tests {
         assert!(!tb[1].history.is_empty());
         assert_eq!(pieces("+45 W"), [("+45".into(), false), ("W".into(), true)]);
         assert_eq!(pieces("-15 W"), [("-15".into(), false), ("W".into(), true)]);
+        // A shortened word keeps its full stop.
+        assert_eq!(pieces("Выкл."), [("Выкл.".into(), true)]);
+        assert_eq!(
+            pieces("12 об."),
+            [("12".into(), false), ("об.".into(), true)]
+        );
     }
 }

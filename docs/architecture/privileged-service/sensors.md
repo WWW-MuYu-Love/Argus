@@ -64,9 +64,17 @@ Intel 服务器与 HEDT 平台（X99、X299、W790 及对应的至强）不扫�
 
 两种处理器单次最多读取 256 个逻辑处理器。AMD 的采集线程按处理器组逐个设置并恢复亲和性，循环预算为 500 ms；仅在单插槽配置读取节点 0，未知的 CCD / 电压布局不猜测。
 
-Intel 封装温度、功耗、功耗限制及 Ring 指标由独立线程固定在组 0 的逻辑处理器 0 读取。每个逻辑处理器使用独立工作线程，在首次读取时绑定对应处理器，后续读取保持亲和性；最多覆盖 256 个逻辑处理器。各线程按请求刷新，65 秒无请求释放模块与亲和性，失效读数在 3 秒后清空。当后台采样间隔超过 3 秒缓存期时，服务并行唤醒已过期的空闲核心线程并在有界时间内等待完整每核读数，已在运行中停滞的线程直接跳过。
+单插槽 Intel 的封装温度、功耗、功耗限制及 Ring 指标由独立线程固定在组 0 的逻辑处理器 0 读取。每个逻辑处理器使用独立工作线程，在首次读取时绑定对应处理器，后续读取保持亲和性。各线程按请求刷新，65 秒无请求释放模块与亲和性，失效读数在 3 秒后清空。当后台采样间隔超过 3 秒缓存期时，服务并行唤醒已过期的空闲核心线程并在有界时间内等待完整每核读数，已在运行中停滞的线程直接跳过。
 
 合并时按物理核心组织数据，SMT 有效频率与 C0 活动率仅在全部兄弟线程都有有效读数时求均值。某个线程的初次迁移或读取发生延迟时，其余核心与封装读数继续刷新。
+
+## 双路至强
+
+Family 6 的 Haswell-EP（3Fh）与 Broadwell-EP（4Fh）支持两个插槽。`cpu/packages.rs` 读取 Windows [物理封装关系](https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-processor_relationship)的所有处理器组掩码，按首个逻辑处理器的组号和组内编号排序。每个逻辑处理器须恰好属于一个封装，同一物理核心的全部线程须属于同一封装。拓扑不完整时保留未适配状态。
+
+`intel_packages.rs` 逐个绑定到各插槽的首个逻辑处理器，分别读取温度目标 `0x1A2` 和封装热状态 `0x1B1`。每核工作线程读取 `0x19C`。读数范围参照 [LibreHardwareMonitor 的处理器分组](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/c511dc8cae1714c4f81bfb87f2997e5fd47acf51/LibreHardwareMonitorLib/Hardware/Cpu/CpuGroup.cs#L152)、[封装读取](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/c511dc8cae1714c4f81bfb87f2997e5fd47acf51/LibreHardwareMonitorLib/Hardware/Cpu/IntelCpu.cs#L624)与 [Linux coretemp](https://github.com/torvalds/linux/blob/db6b008457e987e362b61ad7770d1bccda300904/drivers/hwmon/coretemp.c#L498)。单插槽的 Ring、封装限制和主板探测路径在双路系统上跳过。
+
+`CpuInfo.coreSockets` 按物理核心编号记录所属插槽，`CpuSensors.socketCelsius` 按插槽编号记录温度。旧快照缺少这两个字段时按空列表处理。封装温度摘要取最高有效值。两个插槽分别读取 RAPL 单位和能量，独立维护差分基线，两路有效时才合计功耗。
 
 ## 宿主的轮询
 
@@ -76,21 +84,43 @@ Intel 封装温度、功耗、功耗限制及 Ring 指标由独立线程固定�
 
 ## SMU 与主板传感器
 
-SMU 只按内嵌的 73 个精确版本布局解析（位于 [CPU 布局目录](../../../crates/argus-service/vendor/cpu-layouts)），未知版本不套用相邻版本。字段经有限值与单位范围校验，总线繁忙时最多复用 3 秒内读数，APU 暂态拒绝更新时短暂等待后重试一次。周期读数只返回解析后的字段，完整表仅由[原始表采样](#原始表采样)返回；物理地址不进入 IPC。大型 Threadripper 表仅读取首个 4 KiB 页面。每核能量按物理核心计数，APERF／MPERF 按逻辑处理器采样后合并，SMT 共享功耗不重复相加。
+SMU 按内嵌的 75 个精确版本布局解析，见 [CPU 布局目录](../../../crates/argus-service/vendor/cpu-layouts)。未知版本不套用相邻版本。字段经有限值与单位范围校验，总线繁忙时最多复用 3 秒内读数，APU 暂态拒绝更新时短暂等待后重试一次。
+
+周期读数只返回解析后的字段，完整表仅由[原始表采样](#原始表采样)返回。物理地址不进入 IPC。大型 Threadripper 表仅读取首个 4 KiB 页面。每核能量按物理核心计数，APERF／MPERF 按逻辑处理器采样后合并，SMT 共享功耗不重复相加。
 
 Granite Ridge `0x00620205`（双 CCD 16 槽位）、`0x00620105`（单 CCD 8 槽位）、单 CCD Raphael `0x00540104`（8 槽位）与 6 核 Vermeer `0x00380905` 各自独立映射。`0x00620205` 不套用 `0x00621202` 头部与供电布局，不把 FIT 当实时频率，区分 SoC 设定电压与 SVI3 遥测电压，也不显示未经确认的 EDC/VRM/L3 候选。
 
 含禁用核心的 CCD 通过现有 PawnIO 模块按 [ZenStates-Core 固定寄存器布局](https://github.com/irusanov/ZenStates-Core/blob/869b7e82572337e5a673e92230edc92bddf0e44b/Cpu.cs#L251) 读取禁用位图。服务逐 CCD 校验 CoreId 与槽位并跳过禁用槽位（零电压、100% CC6）；位图缺失或不一致时每核字段保留未知并重试，封装级读数照常显示。
 
-Nuvoton 传感器访问使用 `Global\Access_ISABUS.HTP.Method`，等待不超过 20 ms。芯片 ID、BAR、厂商 ID 和固定寄存器均校验后才读取；只暂时调整配置选择器、银行选择器和监测 I/O 门控，随后恢复原值。接口不提供 PWM、风扇曲线或任意端口写入。
+### Dragon Range
 
-ITE 目前只接入 IT8728F，使用同一个锁。服务先不发送进入序列，直接读取芯片 ID。ITE 芯片此时应答，说明固件让它停在配置模式：服务不向它发送 Nuvoton 或 ITE 的进入序列，读完也不退出配置模式。芯片不应答时，服务才以 ITE 的四字节序列进入配置模式，结束时经寄存器 `02h` 退出。
+`0x00540108` 与 `0x00540208` 限定在 Family 19h Model 61h，分别读取 1,724 和 2,256 字节。[7745HX 的六帧采样](https://github.com/Ray-lea/Argus/issues/1023)与 [7945HX 的原始表](https://github.com/irusanov/ZenTimings/issues/57#issuecomment-2507152441)中，SVI3 从 `0xBC` 开始，FCLK、UCLK、MCLK 位于 `0x11C`、`0x12C`、`0x13C`。两台电脑均配置 DDR5-5600，MCLK 为 2,800 MHz。
 
-这一做法与 [Linux it87 驱动](https://github.com/torvalds/linux/blob/master/drivers/hwmon/it87.c)一致。部分主板的第二颗 ITE 芯片（IT8790E、IT8792E／IT8795E 与早期的 IT87952E）由固件置于配置模式，进入或退出配置模式会使整机卡死。
+[ZenStates-Core 的单 CCD 条目](https://github.com/irusanov/ZenStates-Core/blob/66af5ae4871a478e492cef1f65db83c0ce2c41f6/Hardware/PowerTable.cs#L323)在上述采样中的偏移提前了 4 字节，三个时钟均读作 0。VDDP 采用 `0x434`。功耗、电流和温度上限的字段另核对了 [RyzenAdj](https://github.com/FlyGoat/RyzenAdj/blob/44438e1ba2bd5882b7ce68b6d2cfae9599fcf2b8/lib/api.c#L1586)、[zensmu 的布局](https://github.com/brauliobo/zensmu/blob/fcd3de4d42fdd683957270088903a93608862113/crates/zensmu-core/src/ops/pm_table/layouts.rs#L239)及 [8940HX 实测](https://github.com/brauliobo/zensmu/issues/44)。每核数据沿用原有 MSR 读数。
 
-服务仅在环境控制器（逻辑设备 4）已启用时读取其基址，随后恢复原逻辑设备。每次采样先核对厂商寄存器 `58h` 为 `90h`，再读取 5 个 16 位风扇计数，不写入配置或监测寄存器。
+### 主板监测芯片
 
-风扇按硬件通道编号输出。主板电压和温度仅在主板厂商、型号及芯片 ID 匹配时输出；电压使用对应分压，温度先核对多路复用源，再读取固定备用寄存器。电池监测沿用固件当前的启用状态。
+Nuvoton 和 ITE 共用 `Global\Access_ISABUS.HTP.Method`，等待不超过 20 ms。`board/config.rs` 负责配置模式、芯片识别和监测基址校验。芯片 ID 匹配后，经 PawnIO 的 LpcIO 模块核对 BAR，两次读取的基址须一致。服务退出配置模式前恢复原逻辑设备。接口不提供 PWM、风扇曲线或任意端口写入。
+
+各芯片的风扇读数来自三种寄存器布局。
+
+| 文件 | 识别条件 | 读取方法 |
+| --- | --- | --- |
+| `nct67xx.rs` | 厂商 ID 为 `0x5CA3` | 读 13 位计数，恢复原寄存器组和监测 I/O 门控 |
+| `nct6687.rs` | 逻辑设备 11 已启用，EC 客户 ID 属于微星 | 按启用位读取最多 16 个大端序转速值 |
+| `ite.rs` | 逻辑设备 4 已启用，寄存器 `58h` 为 `90h` | 按低字节、高字节的顺序读 16 位计数 |
+
+NCT6701D 的 [芯片 ID](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/1a3b6ccd8f70229815ba9a81ad254374e813a977/LibreHardwareMonitorLib/Hardware/Motherboard/Lpc/LpcIO.cs#L450) 与[七路风扇计数器](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/e96bbe31942261c8b7dc0493e5963526cdbc9d78/LibreHardwareMonitorLib/Hardware/Motherboard/Lpc/Nct677X.cs#L222)采用 LibreHardwareMonitor 的定义。NCT6687D 系列沿用 [Linux nct6683 驱动](https://github.com/torvalds/linux/blob/a9a8d1de2eb9efa8124ed24116273ce27e177d23/drivers/hwmon/nct6683.c)的 EC 端口 1。服务核对 `0x602` 的客户 ID，按 `0x1C0` 起各通道的最高位筛选输入，从 `0x140` 起读取转速。采样只写页选择和索引端口。
+
+ITE 探测先直接读芯片 ID。固件已让芯片停在配置模式时，服务保留该状态，跳过进入和退出序列。芯片未应答时才发送 ITE 的四字节序列，结束时经寄存器 `02h` 退出。这一做法与 [Linux it87 驱动](https://github.com/torvalds/linux/blob/c6f2b1764aa03c2dcb45c334075be198a270e33f/drivers/hwmon/it87.c)一致。部分主板的第二颗 ITE 芯片（IT8790E、IT8792E／IT8795E 与早期的 IT87952E）由固件置于配置模式，进入或退出配置模式会使整机卡死。
+
+IT8638E 与 IT8728F 分别读 2 路和 5 路。IT8689E 与 IT8696E 按 [IT87XX](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/4d6996658ff1e3081b6eccf85f826fbf41e2acd1/LibreHardwareMonitorLib/Hardware/Motherboard/Lpc/IT87XX.cs#L179) 和 [it87 扩展驱动](https://github.com/frankcrawford/it87/blob/2668ce9cc3f63b970e2348628d037afc0e46e269/it87.c#L969)读取最多 6 路。服务临时选择第 0 组，按 `0Ch` 的启用位筛选第 4 至第 6 路，读完恢复原组。所有型号都保留固件设定的风扇模式。
+
+### 通道编号与主板接线
+
+风扇按硬件通道编号输出。服务按位记录曾经转动的通道，保留停转后的零值。读取失败时该帧缺测，空缺通道不影响后续编号。
+
+`board/wiring.rs` 按芯片 ID、主板厂商和型号选择接线。匹配后才读取主板电压和温度。电压使用对应分压，温度先核对多路复用源，再读取固定备用寄存器。电池监测沿用固件当前的启用状态。
 
 ## 原始表采样
 

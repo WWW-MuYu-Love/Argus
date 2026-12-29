@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+mod spacing;
+pub use spacing::{Align, Density, Gap, Gaps, Separator};
+
 /// A reading the desktop and taskbar monitors can show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -512,6 +515,12 @@ pub struct DesktopMonitor {
     #[serde(deserialize_with = "lenient_tiles_width")]
     pub tiles_width: u16,
     pub columns: DeskColumns,
+    /// How dense the tiles and the matrix are, and the gaps set by hand
+    /// over that.
+    #[serde(deserialize_with = "lenient_monitor")]
+    pub density: Density,
+    #[serde(deserialize_with = "lenient_monitor")]
+    pub gaps: Gaps,
     /// What the tiles show beside their values, and the devices that show
     /// another, by group (`desk_blocks::Block::key`).
     pub graph: DeskGraph,
@@ -564,6 +573,8 @@ impl Default for DesktopMonitor {
             zoom: 100,
             tiles_width: DEFAULT_TILES_WIDTH,
             columns: DeskColumns::default(),
+            density: Density::default(),
+            gaps: Gaps::default(),
             graph: DeskGraph::default(),
             graphs: BTreeMap::new(),
             wide: BTreeSet::new(),
@@ -609,14 +620,14 @@ impl DesktopMonitor {
 }
 
 /// Own names as kept: each under the key `key` makes of its own, cut as
-/// `taskbar_name` cuts it; one without a key, or with nothing left, goes.
+/// `taskbar_name` cuts it; one without a key goes.
 fn own_names(
     names: &BTreeMap<String, String>,
     key: impl Fn(&str) -> Option<String>,
 ) -> BTreeMap<String, String> {
     names
         .iter()
-        .filter_map(|(of, name)| Some((key(of)?, taskbar_name(name)?)))
+        .filter_map(|(of, name)| Some((key(of)?, taskbar_name(name))))
         .collect()
 }
 
@@ -994,6 +1005,18 @@ pub struct TaskbarMonitor {
     /// Tighter spacing, independent of type size and value format.
     #[serde(deserialize_with = "lenient_monitor")]
     pub compact_layout: bool,
+    /// Wider spacing, where it is not compact (`TaskbarMonitor::density`).
+    #[serde(deserialize_with = "lenient_monitor")]
+    pub loose_layout: bool,
+    /// The gaps set by hand over those of its density.
+    #[serde(deserialize_with = "lenient_monitor")]
+    pub gaps: Gaps,
+    /// Which side a column's text keeps to.
+    #[serde(deserialize_with = "lenient_monitor")]
+    pub align: Align,
+    /// What stands between two devices.
+    #[serde(deserialize_with = "lenient_monitor")]
+    pub separator: Separator,
     /// How taskbar labels are colored (`monochrome`, `colored`, `custom`).
     #[serde(deserialize_with = "lenient_monitor")]
     pub label_color_mode: ColorMode,
@@ -1023,9 +1046,10 @@ pub struct TaskbarMonitor {
     pub format: ValueFormat,
     /// Readings' own names on the taskbar, by reading as saved in
     /// `metrics`: one stands for the reading's device name and its
-    /// parameter's, which follow the language. A name stays while its
-    /// reading is not shown, for when it shows again. A map that does not
-    /// read (a hand edit) is empty, keeping the other settings.
+    /// parameter's, which follow the language, and an empty one hides them.
+    /// A name stays while its reading is not shown, for when it shows
+    /// again. A map that does not read (a hand edit) is empty, keeping the
+    /// other settings.
     #[serde(deserialize_with = "lenient_monitor")]
     pub names: BTreeMap<String, String>,
     /// Pairs of rates shown the other way up on the taskbar, sent above
@@ -1036,13 +1060,33 @@ pub struct TaskbarMonitor {
     pub swapped: BTreeSet<String>,
 }
 
+impl TaskbarMonitor {
+    /// How dense it is: compact as versions before the loose spacing save
+    /// it, which reads the same in either.
+    pub fn density(&self) -> Density {
+        if self.compact_layout {
+            Density::Compact
+        } else if self.loose_layout {
+            Density::Loose
+        } else {
+            Density::Standard
+        }
+    }
+
+    pub fn set_density(&mut self, density: Density) {
+        self.compact_layout = density == Density::Compact;
+        self.loose_layout = density == Density::Loose;
+    }
+}
+
 /// The most characters a reading's own name on the taskbar takes.
 pub const MAX_TASKBAR_NAME: usize = 12;
 
 /// A reading's own name on the taskbar as typed: control characters as
-/// spaces, without spaces around it, cut to `MAX_TASKBAR_NAME` characters;
-/// none when nothing is left, for the reading's usual name.
-pub fn taskbar_name(typed: &str) -> Option<String> {
+/// spaces, without spaces around it, cut to `MAX_TASKBAR_NAME` characters.
+/// Empty when nothing is left: the reading then shows no name, where one
+/// without a name of its own shows its usual one.
+pub fn taskbar_name(typed: &str) -> String {
     let plain = typed
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -1052,8 +1096,7 @@ pub fn taskbar_name(typed: &str) -> Option<String> {
         .chars()
         .take(MAX_TASKBAR_NAME)
         .collect::<String>();
-    let name = name.trim_end();
-    (!name.is_empty()).then(|| name.to_owned())
+    name.trim_end().to_owned()
 }
 
 /// Font family names longer than this are no family's: DirectWrite has no
@@ -1073,11 +1116,11 @@ pub fn font_family(typed: &str) -> Option<String> {
 
 /// Readings' own names as kept: each by its reading as saved
 /// (`Reading::text`), cut as `taskbar_name` cuts it; a name for no reading
-/// this version knows, or with nothing left, goes.
+/// this version knows goes.
 pub fn taskbar_names(names: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     names
         .iter()
-        .filter_map(|(key, name)| Some((Reading::parse(key)?.text(), taskbar_name(name)?)))
+        .filter_map(|(key, name)| Some((Reading::parse(key)?.text(), taskbar_name(name))))
         .collect()
 }
 
@@ -1109,6 +1152,10 @@ impl Default for TaskbarMonitor {
             font_weight: 0,
             rows: 2,
             compact_layout: false,
+            loose_layout: false,
+            gaps: Gaps::default(),
+            align: Align::default(),
+            separator: Separator::default(),
             label_color_mode: ColorMode::Colored,
             label_color: DEFAULT_LABEL_COLOR.to_owned(),
             value_color_mode: ColorMode::Monochrome,
@@ -1167,8 +1214,13 @@ mod tests {
         assert_eq!(edited.graph_of("memory"), DeskGraph::Bar);
         // What every device shows is not kept for one of them.
         assert!(!edited.graphs.contains_key("memory"));
-        assert_eq!(edited.titles.len(), 1);
-        assert_eq!(edited.titles["cpu"], "处理器");
+        // An empty title hides the device's.
+        assert_eq!(
+            edited.titles,
+            [("cpu", "处理器"), ("memory", "")]
+                .map(|(key, name)| (key.to_owned(), name.to_owned()))
+                .into()
+        );
         // A pair's two rates each have one; a single value has no second.
         assert_eq!(
             edited.names.keys().collect::<Vec<_>>(),
@@ -1250,15 +1302,15 @@ mod tests {
 
     #[test]
     fn names_are_cut_as_kept_and_a_map_that_does_not_read_is_empty() {
-        assert_eq!(taskbar_name("  CPU 温度 "), Some("CPU 温度".into()));
-        assert_eq!(taskbar_name("a\tb\n"), Some("a b".into()));
-        assert_eq!(taskbar_name(" \u{7} "), None);
+        assert_eq!(taskbar_name("  CPU 温度 "), "CPU 温度");
+        assert_eq!(taskbar_name("a\tb\n"), "a b");
+        assert_eq!(taskbar_name(" \u{7} "), "");
         // Cut to twelve characters, not bytes, without a space at the end.
         assert_eq!(
             taskbar_name("显卡温度显卡温度显卡温度显卡"),
-            Some("显卡温度显卡温度显卡温度".into())
+            "显卡温度显卡温度显卡温度"
         );
-        assert_eq!(taskbar_name("Graphics     d"), Some("Graphics".into()));
+        assert_eq!(taskbar_name("Graphics     d"), "Graphics");
         let names = BTreeMap::from([
             ("cpuTemperature".to_owned(), " CPU 温度 ".to_owned()),
             ("gpu@pci:10de".to_owned(), "dGPU".to_owned()),
@@ -1273,6 +1325,8 @@ mod tests {
                 ("cpu".to_owned(), "CPU".to_owned()),
                 ("cpuTemperature".to_owned(), "CPU 温度".to_owned()),
                 ("gpu@pci:10de".to_owned(), "dGPU".to_owned()),
+                // An empty one hides the name.
+                ("memory".to_owned(), String::new()),
             ])
         );
         let read = |names: serde_json::Value| -> TaskbarMonitor {

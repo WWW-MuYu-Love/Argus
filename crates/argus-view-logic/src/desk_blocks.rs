@@ -11,6 +11,7 @@ use argus_core::monitors::{
     DeskColumns, DeskGraph, DesktopMonitor, Metric, Reading, TILES_WIDTH, desk_name_of,
 };
 
+use crate::desk_spacing::Spaces;
 use crate::heat::Level;
 use crate::model::Timeline;
 use crate::monitor_projection::{
@@ -30,7 +31,8 @@ pub struct Cell {
     /// What its own name is kept under (`DesktopMonitor::names`).
     pub key: String,
     pub metric: Metric,
-    /// What it is called in full: its own name, or its usual one.
+    /// What it is called in full: its own name, or its usual one; empty
+    /// where its own hides it.
     pub name: String,
     /// Before its value: a rate's mark, a name of its own, or what it is
     /// where its unit does not tell; empty otherwise.
@@ -64,7 +66,7 @@ pub struct Block {
     pub brief: String,
     /// Its first value, or a pair: two rates, two fans.
     pub main: Vec<Cell>,
-    /// The others, temperatures first.
+    /// The others, in their order.
     pub rest: Vec<Cell>,
     pub graph: DeskGraph,
     /// Its tile takes the room of two.
@@ -76,18 +78,6 @@ pub struct Block {
 
 fn text(key: &str) -> String {
     argus_core::i18n::text(key)
-}
-
-fn temperature(metric: Metric) -> bool {
-    matches!(
-        metric,
-        Metric::CpuTemperature
-            | Metric::MemoryTemperature
-            | Metric::GpuTemperature
-            | Metric::GpuHotspot
-            | Metric::GpuMemoryTemperature
-            | Metric::DiskTemperature
-    )
 }
 
 /// The unit of `metric` does not say what it is of its device: another
@@ -332,12 +322,11 @@ pub fn blocks(gauges: &[Gauge], timeline: Option<&Timeline>, look: &DesktopMonit
                     })
                     .collect()
             };
-            let mut rest = gauges[leading..]
+            let rest = gauges[leading..]
                 .iter()
                 .flat_map(|gauge| (0..gauge.parts.len()).map(move |at| (gauge, at)))
                 .map(|(gauge, at)| cell(gauge, at, false, gauge.fraction))
                 .collect::<Vec<_>>();
-            rest.sort_by_key(|cell| !temperature(cell.metric));
             if graph != DeskGraph::Curve {
                 curve.clear();
             }
@@ -368,21 +357,40 @@ pub fn blocks(gauges: &[Gauge], timeline: Option<&Timeline>, look: &DesktopMonit
         .collect()
 }
 
-/// The room between two tiles, and around them.
-pub const TILE_GAP: f32 = 8.;
-/// The least a tile takes.
+/// The least a tile takes with its usual padding.
 const TILE_LEAST: f32 = 144.;
 /// A tile as wide as the default width makes it, two to a row.
 const TILE: f32 = 156.;
 
-/// Where the tiles go in `width`: the rows in turn, each tile its index and
-/// how many columns it takes; and how many columns there are. A tile takes
-/// two when `wide` says so and there are two; the last of a row takes what
-/// is left of it.
-pub fn tile_rows(width: f32, wide: &[bool]) -> (usize, Vec<Vec<(usize, usize)>>) {
+/// The least a tile takes: its values need their room whatever its padding.
+fn least_tile(spaces: &Spaces) -> f32 {
+    TILE_LEAST + 2. * (spaces.inside - 10.)
+}
+
+/// The gap between tiles, and around them, that `TILE` and `TILE_LEAST` go
+/// with.
+const TILE_GAP: f32 = 8.;
+
+/// How wide the tiles are: `chosen`, or as much wider as those that go in a
+/// row of it at the usual gaps need where theirs are larger. Another spacing
+/// then moves no tile to another row.
+pub fn tiles_width(chosen: u16, spaces: &Spaces) -> f32 {
+    let chosen = f32::from(chosen);
+    let columns = ((chosen - TILE_GAP) / (TILE_LEAST + TILE_GAP)).floor();
+    let columns = columns.max(1.);
+    let needed = columns * least_tile(spaces) + (columns - 1.) * spaces.groups + 2. * spaces.edge;
+    chosen.max(needed.min(f32::from(*TILES_WIDTH.end())))
+}
+
+/// Where the tiles go in `width`, set apart as `spaces` says: the rows in
+/// turn, each tile its index and how many columns it takes; and how many
+/// columns there are. A tile takes two when `wide` says so and there are
+/// two; the last of a row takes what is left of it.
+pub fn tile_rows(width: f32, spaces: &Spaces, wide: &[bool]) -> (usize, Vec<Vec<(usize, usize)>>) {
     let asked = |wide: bool| if wide { 2 } else { 1 };
     let units = wide.iter().map(|wide| asked(*wide)).sum::<usize>().max(1);
-    let fit = ((width - TILE_GAP) / (TILE_LEAST + TILE_GAP)).floor();
+    let (gap, around) = (spaces.groups, 2. * spaces.edge);
+    let fit = ((width - around + gap) / (least_tile(spaces) + gap)).floor();
     let columns = (fit.max(1.) as usize).min(units);
     let mut rows: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut left = 0;
@@ -406,20 +414,25 @@ pub fn tile_rows(width: f32, wide: &[bool]) -> (usize, Vec<Vec<(usize, usize)>>)
     (columns, rows)
 }
 
-/// The width the tiles take as an edge is dragged to `width`: a whole
-/// number of tiles at their usual width where that is near, within what is
-/// offered.
-pub fn dragged_width(width: f32) -> u16 {
+/// The width the tiles, set apart as `spaces` says, take as an edge is
+/// dragged to `width`: a whole number of tiles at their usual width where
+/// that is near, within what is offered.
+pub fn dragged_width(width: f32, spaces: &Spaces) -> u16 {
     const NEAR: f32 = 10.;
-    let (least, most) = (*TILES_WIDTH.start(), *TILES_WIDTH.end());
-    let width = width.clamp(f32::from(least), f32::from(most));
-    let step = TILE + TILE_GAP;
-    let whole = ((width - TILE_GAP) / step).round().max(1.) * step + TILE_GAP;
-    if (width - whole).abs() <= NEAR && whole <= f32::from(most) {
+    let least = tiles_width(*TILES_WIDTH.start(), spaces);
+    let most = f32::from(*TILES_WIDTH.end());
+    let width = width.clamp(least, most);
+    let step = TILE + spaces.groups;
+    // What the tiles, each with the gap after it, take less than the whole.
+    let around = 2. * spaces.edge - spaces.groups;
+    let whole = ((width - around) / step).round().max(1.) * step + around;
+    let width = if (width - whole).abs() <= NEAR && (least..=most).contains(&whole) {
         whole as u16
     } else {
         width.round() as u16
-    }
+    };
+    // As wide as it will show.
+    tiles_width(width, spaces) as u16
 }
 
 /// The matrix as an edge is dragged to `width`: the form whose width, as
@@ -449,11 +462,12 @@ pub fn dragged_columns(
 
 #[cfg(test)]
 mod tests {
-    use super::{STEPS, block_key, blocks, dragged_columns, dragged_width, tile_rows};
+    use super::{STEPS, block_key, blocks, dragged_columns, dragged_width, tile_rows, tiles_width};
+    use crate::desk_spacing::Spaces;
     use crate::monitor_projection::gauges;
     use argus_core::hardware::{CpuFanReading, CpuSensors, DiskStats, Hardware, NicStats};
     use argus_core::monitors::{
-        DeskColumns, DeskGraph, DesktopMonitor, Metric, Reading, Thresholds,
+        Density, DeskColumns, DeskGraph, DeskStyle, DesktopMonitor, Metric, Reading, Thresholds,
     };
     use argus_core::{Snapshot, SystemStats};
 
@@ -502,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_is_a_block_with_its_temperature_before_its_other_readings() {
+    fn a_device_is_a_block_with_its_other_readings_in_their_order() {
         let look = DesktopMonitor::default();
         let shown = shown(
             &["cpu", "cpuClock", "cpuTemperature", "memory", "network"],
@@ -517,11 +531,11 @@ mod tests {
         assert_eq!(cpu.main[0].fill, Some(67));
         assert_eq!(
             cpu.rest.iter().map(|cell| cell.metric).collect::<Vec<_>>(),
-            [Metric::CpuTemperature, Metric::CpuClock]
+            [Metric::CpuClock, Metric::CpuTemperature]
         );
         // Their units say what they are; a clock has no limit to fill to.
         assert!(cpu.rest.iter().all(|cell| cell.mark.is_empty()));
-        assert!(cpu.rest[0].bar && !cpu.rest[1].bar);
+        assert!(!cpu.rest[0].bar && cpu.rest[1].bar);
         assert_eq!(shown[2].main.len(), 2);
         assert_eq!(shown[2].main[0].mark, "↓");
     }
@@ -594,6 +608,23 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_name_hides_a_devices_a_values_or_a_mark() {
+        let mut look = DesktopMonitor::default();
+        look.titles.insert("network".into(), String::new());
+        look.names.insert("network".into(), String::new());
+        look.names.insert("gpuTemperature".into(), String::new());
+        let shown = shown(&["network", "gpu", "gpuTemperature"], &look);
+        let network = &shown[0];
+        assert_eq!((network.title.as_str(), network.brief.as_str()), ("", ""));
+        let marks = network.main.iter().map(|cell| cell.mark.as_str());
+        assert_eq!(marks.collect::<Vec<_>>(), ["", "↑"]);
+        // Without a value too, where it would say what is missing.
+        let temperature = &shown[1].rest[0];
+        assert_eq!(temperature.text, argus_core::i18n::text("format.missing"));
+        assert!(temperature.name.is_empty() && temperature.mark.is_empty());
+    }
+
+    #[test]
     fn a_block_keeps_its_settings_by_its_device() {
         let key = |text: &str| block_key(&Reading::parse(text).unwrap());
         assert_eq!(key("gpuClock"), "gpu");
@@ -601,30 +632,71 @@ mod tests {
         assert_eq!(key("boardFan@fan:1"), key("boardFan@fan:6"));
     }
 
+    fn tile_spaces(density: Density) -> Spaces {
+        Spaces::of(&DesktopMonitor {
+            style: DeskStyle::Tiles,
+            density,
+            ..DesktopMonitor::default()
+        })
+    }
+
+    #[test]
+    fn tiles_keep_their_rows_and_their_least_width_whatever_the_gaps() {
+        let usual = tile_spaces(Density::Standard);
+        for density in Density::ALL {
+            let spaces = tile_spaces(density);
+            let around = 2. * spaces.edge;
+            for width in (164..=1000).step_by(7) {
+                let shown = tiles_width(width, &spaces);
+                if density == Density::Standard {
+                    assert_eq!(shown, f32::from(width));
+                }
+                assert_eq!(
+                    f32::from(dragged_width(shown, &spaces)),
+                    tiles_width(dragged_width(shown, &spaces), &spaces)
+                );
+                let (columns, _) = tile_rows(shown, &spaces, &[false; 8]);
+                if density == Density::Loose {
+                    assert_eq!(
+                        columns,
+                        tile_rows(shown.min(f32::from(width)), &usual, &[false; 8]).0
+                    );
+                }
+                let gaps = spaces.groups * (columns - 1) as f32;
+                let tile = (shown - around - gaps) / columns as f32;
+                assert!(tile + 0.01 >= super::least_tile(&spaces), "{width} {tile}");
+            }
+            // An edge dragged near two tiles at their usual width takes it.
+            let two = 2. * 156. + spaces.groups + around;
+            assert_eq!(f32::from(dragged_width(two + 6., &spaces)), two);
+        }
+    }
+
     #[test]
     fn tiles_fill_every_row() {
+        let spaces = tile_spaces(Density::Standard);
         let six = [false; 6];
         // Two columns at the usual width, one where only one fits.
-        let (columns, rows) = tile_rows(336., &six);
+        let (columns, rows) = tile_rows(336., &spaces, &six);
         assert_eq!((columns, rows.len()), (2, 3));
-        assert_eq!(tile_rows(172., &six).1.len(), 6);
+        assert_eq!(tile_rows(172., &spaces, &six).1.len(), 6);
         // The last of a row takes what is left of it.
         assert_eq!(
-            tile_rows(500., &[false; 4]).1,
+            tile_rows(500., &spaces, &[false; 4]).1,
             [vec![(0, 1), (1, 1), (2, 1)], vec![(3, 3)]]
         );
         assert_eq!(
-            tile_rows(336., &[false, true, false]).1,
+            tile_rows(336., &spaces, &[false, true, false]).1,
             [vec![(0, 2)], vec![(1, 2)], vec![(2, 2)]]
         );
         // One asked to be wide takes the one column there is.
-        assert_eq!(tile_rows(172., &[true]).1, [vec![(0, 1)]]);
+        assert_eq!(tile_rows(172., &spaces, &[true]).1, [vec![(0, 1)]]);
         // No more columns than tiles.
-        assert_eq!(tile_rows(1000., &[false, false]).0, 2);
-        assert!(tile_rows(336., &[]).1.is_empty());
+        assert_eq!(tile_rows(1000., &spaces, &[false, false]).0, 2);
+        assert!(tile_rows(336., &spaces, &[]).1.is_empty());
         for width in 164..=1000 {
             let wide = [false, true, false, false, true, false, true];
-            let (columns, rows) = tile_rows(width as f32, &wide);
+            let (columns, rows) = tile_rows(width as f32, &spaces, &wide);
             for row in &rows {
                 assert_eq!(row.iter().map(|(_, span)| span).sum::<usize>(), columns);
             }
@@ -634,12 +706,13 @@ mod tests {
 
     #[test]
     fn a_dragged_edge_snaps_to_whole_tiles_and_to_the_nearest_form() {
-        assert_eq!(dragged_width(330.), 336);
-        assert_eq!(dragged_width(345.), 336);
-        assert_eq!(dragged_width(360.), 360);
-        assert_eq!(dragged_width(20.), 172);
-        assert_eq!(dragged_width(9000.), 992);
-        assert_eq!(dragged_width(980.), 980);
+        let spaces = tile_spaces(Density::Standard);
+        assert_eq!(dragged_width(330., &spaces), 336);
+        assert_eq!(dragged_width(345., &spaces), 336);
+        assert_eq!(dragged_width(360., &spaces), 360);
+        assert_eq!(dragged_width(20., &spaces), 172);
+        assert_eq!(dragged_width(9000., &spaces), 992);
+        assert_eq!(dragged_width(980., &spaces), 980);
         let forms = [
             (DeskColumns::Brief, 204.),
             (DeskColumns::Full, 268.),
