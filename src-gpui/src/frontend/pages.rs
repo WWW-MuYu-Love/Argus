@@ -195,6 +195,21 @@ impl Desktop {
                                             }),
                                     )
                                     .children(edges)
+                                    // On Mica, blending the fading pane into the card
+                                    // in one surface can flash on screen. Keep the
+                                    // original fades and let DWM combine the two.
+                                    .when(under && crate::platform::supports_backdrop(), |card| {
+                                        card.child(
+                                            canvas(
+                                                |_, _, _| {},
+                                                |bounds, _, window, _| {
+                                                    window.separate_composition_layers(bounds);
+                                                },
+                                            )
+                                            .absolute()
+                                            .inset_0(),
+                                        )
+                                    })
                                     .children(pane),
                             ),
                     )
