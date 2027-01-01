@@ -1,5 +1,16 @@
 # Argus patches
 
+`ChartComposition::foreground` and `ChartComposition::foreground_overlay` in
+`src/chart_composition.rs` cache their surfaces by `(FrameKey, RECT)` rather
+than `FrameKey` alone (#1090). When a chart tree is detached and reinstalled on
+the same `FrameKey` after `grouped_foreground` turns on (or a software readout
+changes `Foreground::paint_bounds` between tight `ink` and 64-pixel-aligned
+`overlay_bounds`), both caches repaint for the new bounds and discard any
+same-key foreground-sampling backdrop scan instead of placing a tight-origin
+bitmap at the rounded overlay offset. `reinstalling_chart_tree_with_changed_foreground_bounds_repaints_overlay`
+in `src/scene_cache.rs` exercises the cold-start install, flat handoff, and
+same-key reinstall on WARP and verifies the repainted foreground pixels.
+
 `src/flip_check.rs` compares a small patch of a hardware back buffer before
 presentation and on its return after a complete rotation (#842). The two
 copies share one staging texture, mapped without waiting on a later draw.
@@ -76,6 +87,11 @@ stale before returning to normal presentation. The patch shares the prefix
 comparison with the renderer. When a scroll offset changes, both detail panes
 and wide lists give row copies priority over chart backdrop patches. The first
 complete frame replaces the chart visuals in the same compositor transaction.
+During scrolling, `src/chart_composition.rs` also presents that complete frame
+on the hidden flip chain. DWM can bind the root before it latches the next
+flip even after GPU completion. A busy queue keeps the bitmap visible and
+the next scroll frame retries. `src/chart_output.rs` tracks this per handoff
+so a flat bitmap from an earlier sample cannot skip the first flip.
 Subsequent scrolling frames present their dirty rectangles on the flip chain.
 A frame that shows the swap chain again (the root returns from chart visuals
 or a composition overlay, or a new device's chain is bound) waits, at most
